@@ -118,5 +118,9 @@ target("llaisys")
         if is_plat("linux") then
             os.cp("lib/*.so", "python/llaisys/libllaisys/")
         end
+        -- python/llaisys/libllaisys/__init__.py loads "llaisys.dylib" (no lib prefix)
+        if is_plat("macosx") then
+            os.cp("lib/libllaisys.dylib", "python/llaisys/libllaisys/llaisys.dylib")
+        end
     end)
 target_end()
