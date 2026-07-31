@@ -120,6 +120,7 @@ def check_equal(
     rtol=1e-5,
     strict=False,
 ):
+
     shape = llaisys_result.shape()
     strides = llaisys_result.strides()
     assert shape == torch_answer.shape
@@ -140,13 +141,17 @@ def check_equal(
         ),
     )
     result = torch.as_strided(tmp, shape, strides)
-    api = llaisys.RuntimeAPI(llaisys_result.device_type())
-    api.memcpy_sync(
-        result.data_ptr(),
-        llaisys_result.data_ptr(),
-        (right + 1) * tmp.element_size(),
-        llaisys.MemcpyKind.D2D,
-    )
+    try:
+        api = llaisys.RuntimeAPI(llaisys_result.device_type())
+        api.memcpy_sync(
+            result.data_ptr(),
+            llaisys_result.data_ptr(),
+            (right + 1) * tmp.element_size(),
+            llaisys.MemcpyKind.D2D,
+        )
+    except Exception as e:
+        print("Error in memcpy_sync:", e)
+        raise
 
     if strict:
         if torch.equal(result, torch_answer):

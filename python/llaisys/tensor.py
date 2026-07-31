@@ -1,5 +1,5 @@
 from typing import Sequence, Tuple
-
+import ctypes
 from .libllaisys import (
     LIB_LLAISYS,
     llaisysTensor_t,
@@ -52,10 +52,12 @@ class Tensor:
         return int(LIB_LLAISYS.tensorGetNdim(self._tensor))
 
     def dtype(self) -> DataType:
-        return DataType(LIB_LLAISYS.tensorGetDataType(self._tensor))
+        raw = LIB_LLAISYS.tensorGetDataType(self._tensor)
+        return DataType(raw)
 
     def device_type(self) -> DeviceType:
-        return DeviceType(LIB_LLAISYS.tensorGetDeviceType(self._tensor))
+        raw = LIB_LLAISYS.tensorGetDeviceType(self._tensor)
+        return DeviceType(raw)
 
     def device_id(self) -> int:
         return int(LIB_LLAISYS.tensorGetDeviceId(self._tensor))
@@ -72,8 +74,10 @@ class Tensor:
     def __repr__(self):
         return f"<Tensor shape={self.shape}, dtype={self.dtype}, device={self.device_type}:{self.device_id}>"
 
-    def load(self, data: c_void_p):
-        LIB_LLAISYS.tensorLoad(self._tensor, data)
+    def load(self, data: int) -> None:
+        """加载外部数据到张量"""
+        # data 是 Python 整数（内存地址），需转为 ctypes.c_void_p
+        LIB_LLAISYS.tensorLoad(self._tensor, ctypes.c_void_p(data))
 
     def is_contiguous(self) -> bool:
         return bool(LIB_LLAISYS.tensorIsContiguous(self._tensor))
