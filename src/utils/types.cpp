@@ -39,28 +39,53 @@ float _f16_to_f32(fp16_t val) {
 
 fp16_t _f32_to_f16(float val) {
     uint32_t f32;
-    memcpy(&f32, &val, sizeof(f32));               // Read the bits of the float32
-    uint16_t sign = (f32 >> 16) & 0x8000;          // Extract the sign bit
-    int32_t exponent = ((f32 >> 23) & 0xFF) - 127; // Extract and de-bias the exponent
-    uint32_t mantissa = f32 & 0x7FFFFF;            // Extract the mantissa (fraction part)
+    memcpy(&f32, &val, sizeof(f32));
+    const uint16_t sign = static_cast<uint16_t>((f32 >> 16) & 0x8000);
+    const uint32_t exponent = (f32 >> 23) & 0xFF;
+    const uint32_t mantissa = f32 & 0x7FFFFF;
 
-    if (exponent >= 16) { // Special cases for Inf and NaN
-        // NaN
-        if (exponent == 128 && mantissa != 0) {
-            return fp16_t{static_cast<uint16_t>(sign | 0x7E00)};
+    if (exponent == 0xFF) {
+        if (mantissa == 0) {
+            return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
         }
-        // Infinity
-        return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
-    } else if (exponent >= -14) { // Normalized case
-        return fp16_t{(uint16_t)(sign | ((exponent + 15) << 10) | (mantissa >> 13))};
-    } else if (exponent >= -24) {
-        mantissa |= 0x800000; // Add implicit leading 1
-        mantissa >>= (-14 - exponent);
-        return fp16_t{(uint16_t)(sign | (mantissa >> 13))};
-    } else {
-        // Too small for subnormal: return signed zero
-        return fp16_t{(uint16_t)sign};
+        const uint16_t payload = static_cast<uint16_t>(mantissa >> 13);
+        return fp16_t{static_cast<uint16_t>(sign | 0x7C00 | (payload ? payload : 1))};
     }
+
+    const int32_t half_exponent = static_cast<int32_t>(exponent) - 127 + 15;
+    if (half_exponent >= 31) {
+        return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
+    }
+
+    // Round discarded bits to nearest, with ties going to the even result.
+    auto round_shift = [](uint32_t value, int shift) {
+        const uint32_t truncated = value >> shift;
+        const uint32_t remainder = value & ((uint32_t(1) << shift) - 1);
+        const uint32_t halfway = uint32_t(1) << (shift - 1);
+        return truncated + (remainder > halfway || (remainder == halfway && (truncated & 1)));
+    };
+
+    if (half_exponent <= 0) {
+        if (half_exponent < -10) {
+            return fp16_t{sign};
+        }
+        const uint32_t rounded = round_shift(mantissa | 0x800000, 14 - half_exponent);
+        if (rounded >= 0x400) {
+            return fp16_t{static_cast<uint16_t>(sign | 0x0400)};
+        }
+        return fp16_t{static_cast<uint16_t>(sign | rounded)};
+    }
+
+    uint32_t rounded_mantissa = round_shift(mantissa, 13);
+    int32_t rounded_exponent = half_exponent;
+    if (rounded_mantissa == 0x400) {
+        rounded_mantissa = 0;
+        rounded_exponent++;
+    }
+    if (rounded_exponent >= 31) {
+        return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
+    }
+    return fp16_t{static_cast<uint16_t>(sign | (rounded_exponent << 10) | rounded_mantissa)};
 }
 
 float _bf16_to_f32(bf16_t val) {
