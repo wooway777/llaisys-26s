@@ -2,6 +2,15 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <type_traits>
+
+// 关键修复：非CUDA编译器下清空__host__/__device__宏
+#if !defined(__CUDACC__)
+#undef __host__
+#undef __device__
+#define __host__
+#define __device__
+#endif
 
 namespace llaisys {
 struct CustomFloat16 {
@@ -38,23 +47,23 @@ inline size_t dsize(llaisysDataType_t dtype) {
     case LLAISYS_DTYPE_U64:
         return sizeof(uint64_t);
     case LLAISYS_DTYPE_F8:
-        return 1; // usually 8-bit float (custom)
+        return 1; // usually 8-bit float
     case LLAISYS_DTYPE_F16:
-        return 2; // 16-bit float
+        return 2; // fp16
     case LLAISYS_DTYPE_BF16:
-        return 2; // bfloat16
+        return 2; // bf16
     case LLAISYS_DTYPE_F32:
         return sizeof(float);
     case LLAISYS_DTYPE_F64:
         return sizeof(double);
     case LLAISYS_DTYPE_C16:
-        return 2; // 2 bytes complex (not standard)
+        return 2;
     case LLAISYS_DTYPE_C32:
-        return 4; // 4 bytes complex
+        return 4;
     case LLAISYS_DTYPE_C64:
-        return 8; // 8 bytes complex
+        return 8;
     case LLAISYS_DTYPE_C128:
-        return 16; // 16 bytes complex
+        return 16;
     case LLAISYS_DTYPE_INVALID:
     default:
         throw std::invalid_argument("Unsupported or invalid data type.");
@@ -107,14 +116,14 @@ inline const char *dtype_to_str(llaisysDataType_t dtype) {
     }
 }
 
-float _f16_to_f32(fp16_t val);
-fp16_t _f32_to_f16(float val);
+__host__ __device__ float _f16_to_f32(fp16_t val);
+__host__ __device__ fp16_t _f32_to_f16(float val);
 
-float _bf16_to_f32(bf16_t val);
-bf16_t _f32_to_bf16(float val);
+__host__ __device__ float _bf16_to_f32(bf16_t val);
+__host__ __device__ bf16_t _f32_to_bf16(float val);
 
 template <typename TypeTo, typename TypeFrom>
-TypeTo cast(TypeFrom val) {
+__host__ __device__ TypeTo cast(TypeFrom val) {
     if constexpr (std::is_same<TypeTo, TypeFrom>::value) {
         return val;
     } else if constexpr (std::is_same<TypeTo, fp16_t>::value && std::is_same<TypeFrom, float>::value) {
