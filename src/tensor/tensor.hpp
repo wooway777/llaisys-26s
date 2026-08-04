@@ -6,12 +6,22 @@ namespace llaisys {
 class Tensor;
 using tensor_t = std::shared_ptr<Tensor>;
 
+// === TensorMeta：张量元数据 ===
+// shape: 各维度大小，如 (3, 4, 5) 表示 3×4×5
+// strides: 每个维度步进一个元素需跳过的元素数，决定内存访问模式
+//   行优先连续时：strides[i] = shape[i+1] * strides[i+1]
 struct TensorMeta {
     llaisysDataType_t dtype;
     std::vector<size_t> shape;
     std::vector<ptrdiff_t> strides;
 };
 
+// === Tensor 类：核心数据结构 ===
+// 设计要点：
+//   1. _meta + _storage + _offset = 零拷贝变换的基础
+//   2. view/permute/slice 修改 _meta（shape/strides）和 _offset，不改 _storage
+//   3. 多个 Tensor 可共享同一 _storage（shared_ptr 引用计数）
+//   4. _offset 用于 slice：新 Tensor 指向 Storage 中的子区间
 class Tensor {
 private:
     TensorMeta _meta;
@@ -43,7 +53,11 @@ public:
 
     bool isContiguous() const;
 
-    // Meta Transform
+    // Meta Transform — 零拷贝变换
+    // 不移动数据，只修改 _meta（shape/strides）和 _offset
+    // permute: 交换 shape/strides 顺序
+    // slice: 增加 _offset + 修改 shape
+    // view: 合并/拆分维度（需满足连续性约束）
     tensor_t permute(const std::vector<size_t> &order) const;
     tensor_t slice(size_t dim, size_t start, size_t end) const;
     tensor_t view(const std::vector<size_t> &shape) const;
@@ -51,7 +65,10 @@ public:
     // Load data from host memory
     void load(const void *src);
 
-    // Challenging features
+    // Challenging features — 涉及数据搬运
+    // contiguous: 非连续张量重排为连续（当前为桩代码）
+    // reshape: 可能触发数据复制的形状变更
+    // to: 跨设备拷贝（如 CPU→NVIDIA）
     tensor_t contiguous() const;
     tensor_t reshape(const std::vector<size_t> &shape) const;
     tensor_t to(llaisysDeviceType_t device_type, int device = -1) const;
