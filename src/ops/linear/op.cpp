@@ -1,7 +1,81 @@
 #include "op.hpp"
 
+#include "../../core/llaisys_core.hpp"
+#include "../../utils.hpp"
+
+#include "cpu/linear_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/linear_nvidia.hpp"
+#endif
+
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
-    TO_BE_IMPLEMENTED();
+    CHECK_SAME_DEVICE(out, in, weight);
+    CHECK_ARGUMENT(out->ndim() == 2, "Linear: out must be 2D");
+    CHECK_ARGUMENT(in->ndim() == 2, "Linear: input must be 2D");
+    CHECK_ARGUMENT(weight->ndim() == 2, "Linear: weight must be 2D");
+    CHECK_ARGUMENT(out->dtype() == in->dtype(), "Linear: out dtype must match input");
+    CHECK_ARGUMENT(weight->dtype() == in->dtype(), "Linear: weight dtype must match input");
+
+    size_t m = in->shape()[0];
+    size_t k = in->shape()[1];
+    size_t n = weight->shape()[0];
+
+    CHECK_ARGUMENT(weight->shape()[1] == k, "Linear: weight second dim must match input second dim");
+    CHECK_ARGUMENT(out->shape()[0] == m, "Linear: out first dim must match input first dim");
+    CHECK_ARGUMENT(out->shape()[1] == n, "Linear: out second dim must match weight first dim");
+
+    const std::byte *bias_data = nullptr;
+    if (bias != nullptr) {
+        CHECK_SAME_DEVICE(out, bias);
+        CHECK_ARGUMENT(bias->ndim() == 1, "Linear: bias must be 1D");
+        CHECK_ARGUMENT(bias->shape()[0] == n, "Linear: bias shape mismatch");
+        CHECK_ARGUMENT(bias->dtype() == in->dtype(), "Linear: bias dtype must match input");
+        ASSERT(bias->isContiguous(), "Linear: bias must be contiguous.");
+        bias_data = bias->data();
+    }
+
+    ASSERT(out->isContiguous() && in->isContiguous() && weight->isContiguous(), "Linear: out, input and weight must be contiguous.");
+
+    if (out->deviceType() == LLAISYS_DEVICE_CPU) {
+        return cpu::linear(
+            out->data(),
+            in->data(),
+            weight->data(),
+            bias_data,
+            in->dtype(),
+            m,
+            n,
+            k);
+    }
+
+    llaisys::core::context().setDevice(out->deviceType(), out->deviceId());
+
+    switch (out->deviceType()) {
+    case LLAISYS_DEVICE_CPU:
+        return cpu::linear(
+            out->data(),
+            in->data(),
+            weight->data(),
+            bias_data,
+            in->dtype(),
+            m,
+            n,
+            k);
+#ifdef ENABLE_NVIDIA_API
+    case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::linear(
+            out->data(),
+            in->data(),
+            weight->data(),
+            bias_data,
+            in->dtype(),
+            m,
+            n,
+            k);
+#endif
+    default:
+        EXCEPTION_UNSUPPORTED_DEVICE;
+    }
 }
 } // namespace llaisys::ops

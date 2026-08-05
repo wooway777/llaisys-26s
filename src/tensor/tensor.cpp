@@ -164,27 +164,99 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    TO_BE_IMPLEMENTED();
+    ptrdiff_t expected_stride = 1;
+
+    for (size_t i = this->ndim(); i > 0; --i) {
+        size_t dim = i - 1;
+
+        if (this->shape()[dim] == 1) {
+            continue;
+        }
+
+        if (this->strides()[dim] != expected_stride) {
+            return false;
+        }
+
+        expected_stride *= static_cast<ptrdiff_t>(this->shape()[dim]);
+    }
+
     return true;
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(order.size() == this->ndim(), "permute order size mismatch");
+
+    std::vector<bool> seen(this->ndim(), false);
+    std::vector<size_t> new_shape(this->ndim());
+    std::vector<ptrdiff_t> new_strides(this->ndim());
+
+    for (size_t i = 0; i < this->ndim(); ++i) {
+        size_t old_dim = order[i];
+
+        CHECK_ARGUMENT(old_dim < this->ndim(), "permute dimension out of range");
+        CHECK_ARGUMENT(!seen[old_dim], "duplicate dimension in permute order");
+
+        seen[old_dim] = true;
+        new_shape[i] = this->shape()[old_dim];
+        new_strides[i] = this->strides()[old_dim];
+    }
+
+    TensorMeta meta{this->dtype(), new_shape, new_strides};
+
+    return std::shared_ptr<Tensor>(new Tensor(meta, _storage, _offset));
 }
 
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(this->isContiguous(), "view only supports contiguous tensor for now");
+
+    size_t new_numel = std::accumulate(
+        shape.begin(),
+        shape.end(),
+        size_t(1),
+        std::multiplies<size_t>());
+
+    CHECK_ARGUMENT(new_numel == this->numel(), "view shape has different number of elements");
+
+    std::vector<ptrdiff_t> new_strides(shape.size());
+    ptrdiff_t stride = 1;
+
+    for (size_t i = shape.size(); i > 0; --i) {
+        size_t dim = i - 1;
+        new_strides[dim] = stride;
+        stride *= static_cast<ptrdiff_t>(shape[dim]);
+    }
+
+    TensorMeta meta{this->dtype(), shape, new_strides};
+
+    return std::shared_ptr<Tensor>(new Tensor(meta, _storage, _offset));
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(dim < this->ndim(), "slice dimension out of range");
+    CHECK_ARGUMENT(start <= end, "slice start must not exceed end");
+    CHECK_ARGUMENT(end <= this->shape()[dim], "slice end out of range");
+
+    std::vector<size_t> new_shape = this->shape();
+    std::vector<ptrdiff_t> new_strides = this->strides();
+
+    new_shape[dim] = end - start;
+
+    size_t new_offset = _offset + start * static_cast<size_t>(this->strides()[dim]) * this->elementSize();
+
+    TensorMeta meta{this->dtype(), new_shape, new_strides};
+
+    return std::shared_ptr<Tensor>(new Tensor(meta, _storage, new_offset));
 }
 
 void Tensor::load(const void *src_) {
-    TO_BE_IMPLEMENTED();
+    size_t bytes = this->numel() * this->elementSize();
+    core::context().setDevice(this->deviceType(), this->deviceId());
+    core::context().runtime().api()->memcpy_sync(
+        this->data(),
+        src_,
+        bytes,
+        LLAISYS_MEMCPY_H2D
+    );
 }
 
 tensor_t Tensor::contiguous() const {

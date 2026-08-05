@@ -4,7 +4,7 @@
 
 namespace llaisys::core {
 
-Context::Context() {
+Context::Context() : _current_runtime(nullptr) {
     // All device types, put CPU at the end
     std::vector<llaisysDeviceType_t> device_typs;
     for (int i = 1; i < LLAISYS_DEVICE_TYPE_COUNT; i++) {
@@ -33,26 +33,28 @@ Context::Context() {
 
 Context::~Context() {
     // Destroy current runtime first.
-    delete _current_runtime;
+    Runtime *current_runtime = _current_runtime;
+    delete current_runtime;
+    _current_runtime = nullptr;
 
     for (auto &runtime_entry : _runtime_map) {
-        std::vector<Runtime *> runtimes = runtime_entry.second;
-        for (auto runtime : runtimes) {
-            if (runtime != nullptr && runtime != _current_runtime) {
+        auto &runtimes = runtime_entry.second;
+        for (auto &runtime : runtimes) {
+            if (runtime != nullptr && runtime != current_runtime) {
                 runtime->_activate();
                 delete runtime;
             }
+            runtime = nullptr;
         }
         runtimes.clear();
     }
-    _current_runtime = nullptr;
     _runtime_map.clear();
 }
 
 void Context::setDevice(llaisysDeviceType_t device_type, int device_id) {
     // If doest not match the current runtime.
     if (_current_runtime == nullptr || _current_runtime->deviceType() != device_type || _current_runtime->deviceId() != device_id) {
-        auto runtimes = _runtime_map[device_type];
+        auto &runtimes = _runtime_map[device_type];
         CHECK_ARGUMENT((size_t)device_id < runtimes.size() && device_id >= 0, "invalid device id");
         if (_current_runtime != nullptr) {
             _current_runtime->_deactivate();
@@ -72,8 +74,8 @@ Runtime &Context::runtime() {
 
 // Global API to get thread-local context.
 Context &context() {
-    thread_local Context thread_context;
-    return thread_context;
+    thread_local Context *thread_context = new Context();
+    return *thread_context;
 }
 
 } // namespace llaisys::core

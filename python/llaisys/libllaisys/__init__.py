@@ -12,6 +12,25 @@ from .llaisys_types import llaisysStream_t
 from .tensor import llaisysTensor_t
 from .tensor import load_tensor
 from .ops import load_ops
+from .qwen2 import load_qwen2
+from .qwen2 import llaisysQwen2Model_t, LlaisysQwen2Meta, LlaisysQwen2Weights
+
+_DLL_DIR_HANDLES = []
+
+
+def _add_windows_dll_dirs(lib_dir: Path):
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+
+    candidate_dirs = [lib_dir]
+    for env_name in ("CUDA_PATH", "CUDA_HOME"):
+        cuda_root = os.environ.get(env_name)
+        if cuda_root:
+            candidate_dirs.append(Path(cuda_root) / "bin")
+
+    for directory in candidate_dirs:
+        if directory.is_dir():
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(str(directory)))
 
 
 def load_shared_library():
@@ -31,6 +50,7 @@ def load_shared_library():
     if not os.path.isfile(lib_path):
         raise FileNotFoundError(f"Shared library not found: {lib_path}")
 
+    _add_windows_dll_dirs(lib_dir)
     return ctypes.CDLL(str(lib_path))
 
 
@@ -38,7 +58,7 @@ LIB_LLAISYS = load_shared_library()
 load_runtime(LIB_LLAISYS)
 load_tensor(LIB_LLAISYS)
 load_ops(LIB_LLAISYS)
-
+load_qwen2(LIB_LLAISYS)
 
 __all__ = [
     "LIB_LLAISYS",
@@ -52,4 +72,7 @@ __all__ = [
     "llaisysMemcpyKind_t",
     "MemcpyKind",
     "llaisysStream_t",
+    "llaisysQwen2Model_t",
+    "LlaisysQwen2Meta",
+    "LlaisysQwen2Weights",
 ]
