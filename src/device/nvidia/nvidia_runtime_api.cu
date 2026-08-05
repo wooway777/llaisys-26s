@@ -1,56 +1,80 @@
 #include "../runtime_api.hpp"
+#include "../src/utils/check.hpp"
+#include "llaisys.h"
 
 #include <cstdlib>
 #include <cstring>
+
+#include <cuda_runtime.h>
+
+cudaMemcpyKind toCudaMemcpyKind(llaisysMemcpyKind_t kind) {
+    switch (kind) {
+    case LLAISYS_MEMCPY_H2H: return cudaMemcpyHostToHost;
+    case LLAISYS_MEMCPY_H2D: return cudaMemcpyHostToDevice;
+    case LLAISYS_MEMCPY_D2H: return cudaMemcpyDeviceToHost;
+    case LLAISYS_MEMCPY_D2D: return cudaMemcpyDeviceToDevice;
+    }
+    EXCEPTION_UNSUPPORTED_DEVICE;
+}
 
 namespace llaisys::device::nvidia {
 
 namespace runtime_api {
 int getDeviceCount() {
-    TO_BE_IMPLEMENTED();
+    int n = 0;
+    cudaError_t err = cudaGetDeviceCount(&n);
+    ASSERT(err == cudaSuccess, "cudaGetDeviceCount failed");
+    return n;
 }
 
-void setDevice(int) {
-    TO_BE_IMPLEMENTED();
+void setDevice(int id) {
+    ASSERT(cudaSetDevice(id) == cudaSuccess, "cudaSetDevice failed");
 }
 
 void deviceSynchronize() {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
 }
 
 llaisysStream_t createStream() {
-    TO_BE_IMPLEMENTED();
+    cudaStream_t stream;
+    cudaError_t err = cudaStreamCreate(&stream);
+    ASSERT(err == cudaSuccess, "createStream failed");
+    return reinterpret_cast<llaisysStream_t>(stream);
 }
 
 void destroyStream(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess, "destroyStream failed");
 }
 void streamSynchronize(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(&stream)) == cudaSuccess, "destroyStream failed");
 }
 
 void *mallocDevice(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    ASSERT(cudaMalloc(&ptr, size) == cudaSuccess, "cudaMalloc failed");
+    return ptr;
 }
 
 void freeDevice(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaFree(ptr) == cudaSuccess, "cudaFree failed");
 }
 
 void *mallocHost(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    ASSERT(cudaMallocHost(&ptr, size) == cudaSuccess, "cudaMallocHost failed");
+    return ptr;
 }
 
 void freeHost(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaFreeHost(ptr) == cudaSuccess, "cudaFreeHost failed");
 }
 
 void memcpySync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+    ASSERT(cudaMemcpy(dst, src, size, toCudaMemcpyKind(kind)) == cudaSuccess, "cudaMemcpy failed");
 }
 
-void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind, llaisysStream_t stream) {
+    ASSERT(cudaMemcpyAsync(dst, src, size, toCudaMemcpyKind(kind), static_cast<cudaStream_t>(stream)) == cudaSuccess, "cudaMemcpyAsync failed");
 }
 
 static const LlaisysRuntimeAPI RUNTIME_API = {

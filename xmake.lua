@@ -103,6 +103,12 @@ target("llaisys")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
 
+    if has_config("nv-gpu") then
+        add_rules("cuda")  -- 触发 devlink（llaisys 是 shared，会执行 device-link）
+        add_linkdirs("/usr/local/cuda/lib64")
+        add_links("cudart")
+    end
+
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")

@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/self_attention_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/self_attention_nvidia.hpp"
+#endif
 
 namespace llaisys::ops {
 void self_attention(tensor_t attn_val, tensor_t q, tensor_t k, tensor_t v, float scale) {
@@ -61,7 +64,19 @@ void self_attention(tensor_t attn_val, tensor_t q, tensor_t k, tensor_t v, float
     switch (attn_val->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
+        nvidia::self_attention(
+            attn_val->data(),
+            q->data(),
+            k->data(),
+            v->data(),
+            attn_val->dtype(),
+            query_len,
+            total_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim,
+            scale);
         return;
 #endif
     default:

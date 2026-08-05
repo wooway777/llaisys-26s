@@ -2,6 +2,9 @@
 #include "../../core/llaisys_core.hpp"
 #include "../../utils.hpp"
 #include "cpu/embedding_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/embedding_nvidia.hpp"
+#endif
 
 namespace llaisys::ops {
 void embedding(tensor_t out, tensor_t index, tensor_t weight) {
@@ -42,7 +45,14 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
     switch (weight->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
+        nvidia::embedding(
+            out->data(),
+            index->data(),
+            weight->data(),
+            weight->dtype(),
+            index->shape()[0],
+            weight->shape()[1],
+            weight->shape()[0]);
         return;
 #endif
     default:
