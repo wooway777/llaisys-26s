@@ -1,0 +1,134 @@
+#pragma once
+
+#include "llaisys.h"
+
+#include <musa_runtime.h>
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace llaisys::ops::moore {
+
+__device__ inline float bits_to_float(uint32_t bits) {
+    union {
+        uint32_t u;
+        float f;
+    } value;
+    value.u = bits;
+    return value.f;
+}
+
+__device__ inline uint32_t float_to_bits(float value) {
+    union {
+        uint32_t u;
+        float f;
+    } bits;
+    bits.f = value;
+    return bits.u;
+}
+
+__device__ inline float f16_to_float(uint16_t value) {
+    uint32_t sign = static_cast<uint32_t>(value & 0x8000) << 16;
+    uint32_t exp = (value >> 10) & 0x1f;
+    uint32_t mant = value & 0x03ff;
+
+    if (exp == 0) {
+        if (mant == 0) {
+            return bits_to_float(sign);
+        }
+        exp = 1;
+        while ((mant & 0x0400) == 0) {
+            mant <<= 1;
+            --exp;
+        }
+        mant &= 0x03ff;
+    } else if (exp == 31) {
+        return bits_to_float(sign | 0x7f800000u | (mant << 13));
+    }
+
+    uint32_t exp32 = exp + (127 - 15);
+    return bits_to_float(sign | (exp32 << 23) | (mant << 13));
+}
+
+__device__ inline uint16_t float_to_f16(float value) {
+    uint32_t bits = float_to_bits(value);
+    uint32_t sign = (bits >> 16) & 0x8000;
+    uint32_t exp = (bits >> 23) & 0xff;
+    uint32_t mant = bits & 0x7fffff;
+
+    if (exp == 255) {
+        return static_cast<uint16_t>(sign | 0x7c00 | (mant ? 0x0200 : 0));
+    }
+
+    int32_t exp16 = static_cast<int32_t>(exp) - 127 + 15;
+    if (exp16 >= 31) {
+        return static_cast<uint16_t>(sign | 0x7c00);
+    }
+    if (exp16 <= 0) {
+        if (exp16 < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        mant |= 0x800000;
+        uint32_t shift = static_cast<uint32_t>(14 - exp16);
+        uint32_t rounded = (mant + (1u << (shift - 1))) >> shift;
+        return static_cast<uint16_t>(sign | rounded);
+    }
+
+    uint32_t rounded = mant + 0x1000;
+    if (rounded & 0x800000) {
+        rounded = 0;
+        ++exp16;
+        if (exp16 >= 31) {
+            return static_cast<uint16_t>(sign | 0x7c00);
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp16) << 10) | (rounded >> 13));
+}
+
+__device__ inline float bf16_to_float(uint16_t value) {
+    return bits_to_float(static_cast<uint32_t>(value) << 16);
+}
+
+__device__ inline uint16_t float_to_bf16(float value) {
+    uint32_t bits = float_to_bits(value);
+    uint32_t lsb = (bits >> 16) & 1u;
+    return static_cast<uint16_t>((bits + 0x7fffu + lsb) >> 16);
+}
+
+__device__ inline float load_value(const void *data, size_t index, llaisysDataType_t type) {
+    switch (type) {
+    case LLAISYS_DTYPE_F32:
+        return reinterpret_cast<const float *>(data)[index];
+    case LLAISYS_DTYPE_F16:
+        return f16_to_float(reinterpret_cast<const uint16_t *>(data)[index]);
+    case LLAISYS_DTYPE_BF16:
+        return bf16_to_float(reinterpret_cast<const uint16_t *>(data)[index]);
+    default:
+        return 0.0f;
+    }
+}
+
+__device__ inline void store_value(void *data, size_t index, float value, llaisysDataType_t type) {
+    switch (type) {
+    case LLAISYS_DTYPE_F32:
+        reinterpret_cast<float *>(data)[index] = value;
+        break;
+    case LLAISYS_DTYPE_F16:
+        reinterpret_cast<uint16_t *>(data)[index] = float_to_f16(value);
+        break;
+    case LLAISYS_DTYPE_BF16:
+        reinterpret_cast<uint16_t *>(data)[index] = float_to_bf16(value);
+        break;
+    default:
+        break;
+    }
+}
+
+inline void launch_check() {
+    auto error = musaGetLastError();
+    if (error != musaSuccess) {
+        throw std::runtime_error(musaGetErrorString(error));
+    }
+}
+
+} // namespace llaisys::ops::moore

@@ -26,6 +26,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- Moore Threads MUSA --
+option("moore-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for Moore Threads MUSA GPU")
+option_end()
+
+if has_config("moore-gpu") then
+    add_defines("ENABLE_MOORE_API")
+    includes("xmake/moore.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -47,6 +59,9 @@ target("llaisys-device")
     add_deps("llaisys-device-cpu")
     if has_config("nv-gpu") then
         add_deps("llaisys-device-nvidia")
+    end
+    if has_config("moore-gpu") then
+        add_deps("llaisys-device-moore")
     end
 
     set_languages("cxx17")
@@ -96,6 +111,9 @@ target("llaisys-ops")
     add_deps("llaisys-ops-cpu")
     if has_config("nv-gpu") then
         add_deps("llaisys-ops-nvidia")
+    end
+    if has_config("moore-gpu") then
+        add_deps("llaisys-ops-moore")
     end
 
     set_languages("cxx17")

@@ -23,10 +23,10 @@ def _add_windows_dll_dirs(lib_dir: Path):
         return
 
     candidate_dirs = [lib_dir]
-    for env_name in ("CUDA_PATH", "CUDA_HOME"):
-        cuda_root = os.environ.get(env_name)
-        if cuda_root:
-            candidate_dirs.append(Path(cuda_root) / "bin")
+    for env_name in ("CUDA_PATH", "CUDA_HOME", "MUSA_HOME", "MUSA_PATH"):
+        sdk_root = os.environ.get(env_name)
+        if sdk_root:
+            candidate_dirs.append(Path(sdk_root) / "bin")
 
     for directory in candidate_dirs:
         if directory.is_dir():
