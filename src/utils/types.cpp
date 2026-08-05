@@ -52,11 +52,19 @@ fp16_t _f32_to_f16(float val) {
         // Infinity
         return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
     } else if (exponent >= -14) { // Normalized case
-        return fp16_t{(uint16_t)(sign | ((exponent + 15) << 10) | (mantissa >> 13))};
-    } else if (exponent >= -24) {
+        uint16_t remain = mantissa & 0x1FFF;
+        uint16_t half = 0x1000;
+        bool round_up = (remain > half || (remain == half && (mantissa & 0x2000)));
+        return fp16_t{(uint16_t)(sign | (((exponent + 15) << 10) + (mantissa >> 13) + round_up))};
+    } else if (exponent >= -25) {
         mantissa |= 0x800000; // Add implicit leading 1
-        mantissa >>= (-14 - exponent);
-        return fp16_t{(uint16_t)(sign | (mantissa >> 13))};
+        uint32_t shift = -exponent - 1;
+        uint32_t remain = mantissa & ((1u << shift) - 1);
+        uint32_t half = 1u << (shift - 1);
+        mantissa >>= shift;
+        bool round_up = (remain > half || (remain == half && (mantissa & 1)));
+        mantissa += round_up;
+        return fp16_t{(uint16_t)(sign | mantissa)};
     } else {
         // Too small for subnormal: return signed zero
         return fp16_t{(uint16_t)sign};
