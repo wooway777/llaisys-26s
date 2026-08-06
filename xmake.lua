@@ -18,6 +18,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- MetaX (MACA) --
+option("mx-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX GPU")
+option_end()
+
+if has_config("mx-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -107,6 +119,12 @@ target("llaisys")
         add_rules("cuda")  -- 触发 devlink（llaisys 是 shared，会执行 device-link）
         add_linkdirs("/usr/local/cuda/lib64")
         add_links("cudart")
+    end
+
+    if has_config("mx-gpu") then
+        add_deps("llaisys-ops-metax")
+        add_deps("llaisys-device-metax")
+        add_rpathdirs("/opt/maca/lib")
     end
 
     set_languages("cxx17")

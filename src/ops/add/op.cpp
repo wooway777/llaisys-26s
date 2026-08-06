@@ -4,6 +4,9 @@
 
 #include "cpu/add_cpu.hpp"
 #include "nvidia/add_nvidia.hpp"
+#ifdef ENABLE_METAX_API
+#include "metax/add_metax.hpp"
+#endif
 
 namespace llaisys::ops {
 void add(tensor_t c, tensor_t a, tensor_t b) {
@@ -28,6 +31,12 @@ void add(tensor_t c, tensor_t a, tensor_t b) {
         nvidia::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
         return;
 #endif
+#ifdef ENABLE_METAX_API
+    case LLAISYS_DEVICE_METAX:
+        metax::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
+        return;
+#endif
+
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;
     }

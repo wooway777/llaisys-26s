@@ -7,6 +7,10 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/linear_nvidia.hpp"
 #endif
+#ifdef ENABLE_METAX_API
+#include "metax/linear_metax.hpp"
+#endif
+
 
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
@@ -69,6 +73,20 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
             out_features);
         return;
 #endif
+#ifdef ENABLE_METAX_API
+    case LLAISYS_DEVICE_METAX:
+        metax::linear(
+            out->data(),
+            in->data(),
+            weight->data(),
+            bias ? bias->data() : nullptr,
+            out->dtype(),
+            batch_size,
+            in_features,
+            out_features);
+        return;
+#endif
+
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;
     }

@@ -5,6 +5,10 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/embedding_nvidia.hpp"
 #endif
+#ifdef ENABLE_METAX_API
+#include "metax/embedding_metax.hpp"
+#endif
+
 
 namespace llaisys::ops {
 void embedding(tensor_t out, tensor_t index, tensor_t weight) {
@@ -55,6 +59,19 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
             weight->shape()[0]);
         return;
 #endif
+#ifdef ENABLE_METAX_API
+    case LLAISYS_DEVICE_METAX:
+        metax::embedding(
+            out->data(),
+            index->data(),
+            weight->data(),
+            weight->dtype(),
+            index->shape()[0],
+            weight->shape()[1],
+            weight->shape()[0]);
+        return;
+#endif
+
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;
     }
