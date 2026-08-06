@@ -20,6 +20,8 @@ typedef struct LlaisysQwen2Model {
     LlaisysQwen2Weights weights;
     std::vector<llaisys::tensor_t> k_cache, v_cache;
     size_t cached_len = 0;
+    llaisysDeviceType_t device_type;
+    int device_id;
 } LlaisysQwen2Model;
 
 static void layer_forward(llaisys::tensor_t &x, 
@@ -91,9 +93,11 @@ __C {
                                                int ndevice) {
         LlaisysQwen2Model *model = new LlaisysQwen2Model;
         model->meta = *meta;
+        model->device_type = device;
+        model->device_id = device_ids[0];
         auto make_tensor = [&](const std::vector<size_t> &shape) -> llaisysTensor_t {
             return new LlaisysTensor{llaisys::Tensor::create(
-                shape, meta->dtype, device, device_ids[0]
+                shape, meta->dtype, model->device_type, model->device_id
             )};
         };
 
@@ -122,8 +126,12 @@ __C {
         model->weights.mlp_down_w  = make_layer_tensors({meta->hs, meta->di});
         size_t cache_len = std::min<size_t>(meta->maxseq, 2048);
         for (size_t i = 0; i < meta->nlayer; ++i) {
-            model->k_cache.push_back(llaisys::Tensor::create({cache_len, meta->nkvh, meta->dh}, meta->dtype));
-            model->v_cache.push_back(llaisys::Tensor::create({cache_len, meta->nkvh, meta->dh}, meta->dtype));
+            model->k_cache.push_back(llaisys::Tensor::create(
+                {cache_len, meta->nkvh, meta->dh}, meta->dtype,
+                model->device_type, model->device_id));
+            model->v_cache.push_back(llaisys::Tensor::create(
+                {cache_len, meta->nkvh, meta->dh}, meta->dtype,
+                model->device_type, model->device_id));
         }
         return model;
     }
@@ -162,7 +170,8 @@ __C {
         bool prefill = (model->cached_len == 0);
         size_t seq_len = prefill ? ntoken : 1;
 
-        auto idx = llaisys::Tensor::create({seq_len}, LLAISYS_DTYPE_I64);
+        auto idx = llaisys::Tensor::create(
+            {seq_len}, LLAISYS_DTYPE_I64, model->device_type, model->device_id);
         if (prefill)
             idx->load(token_ids);
         else {
@@ -170,13 +179,16 @@ __C {
             idx->load(&last);
         }
         
-        auto pos_ids = llaisys::Tensor::create({seq_len}, LLAISYS_DTYPE_I64);
+        auto pos_ids = llaisys::Tensor::create(
+            {seq_len}, LLAISYS_DTYPE_I64, model->device_type, model->device_id);
         std::vector<int64_t> pos(seq_len);
         for (size_t i = 0; i < seq_len; ++i)
             pos[i] = int64_t(model->cached_len + i);
         pos_ids->load(pos.data());
 
-        auto x = llaisys::Tensor::create({seq_len, model->meta.hs}, model->meta.dtype);
+        auto x = llaisys::Tensor::create(
+            {seq_len, model->meta.hs}, model->meta.dtype,
+            model->device_type, model->device_id);
         llaisys::ops::embedding(x, idx, model->weights.in_embed->tensor);
         float scale = 1.0f / sqrt(float(model->meta.dh));
 
@@ -184,17 +196,30 @@ __C {
             layer_forward(x, i, model->weights, model->meta, pos_ids, scale,
                         model->k_cache[i], model->v_cache[i], model->cached_len);
         
-        auto h_final = llaisys::Tensor::create({seq_len, model->meta.hs}, model->meta.dtype);
+        auto h_final = llaisys::Tensor::create(
+            {seq_len, model->meta.hs}, model->meta.dtype,
+            model->device_type, model->device_id);
         llaisys::ops::rms_norm(h_final, x, model->weights.out_norm_w->tensor, model->meta.epsilon);
-        auto logits = llaisys::Tensor::create({seq_len, model->meta.voc}, model->meta.dtype);
+        auto logits = llaisys::Tensor::create(
+            {seq_len, model->meta.voc}, model->meta.dtype,
+            model->device_type, model->device_id);
         llaisys::ops::linear(logits, h_final, model->weights.out_embed->tensor, nullptr);
 
         auto last = logits->slice(0, seq_len - 1, seq_len);
         auto last_1d = last->view({model->meta.voc});
-        auto max_idx = llaisys::Tensor::create({1}, LLAISYS_DTYPE_I64);
-        auto max_val = llaisys::Tensor::create({1}, model->meta.dtype);
+        auto max_idx = llaisys::Tensor::create(
+            {1}, LLAISYS_DTYPE_I64, model->device_type, model->device_id);
+        auto max_val = llaisys::Tensor::create(
+            {1}, model->meta.dtype, model->device_type, model->device_id);
         llaisys::ops::argmax(max_idx, max_val, last_1d);
-        int64_t next = *reinterpret_cast<const int64_t *>(max_idx->data());
+        int64_t next = 0;
+        if (model->device_type == LLAISYS_DEVICE_CPU) {
+            next = *reinterpret_cast<const int64_t *>(max_idx->data());
+        } else {
+            llaisys::core::context().setDevice(model->device_type, model->device_id);
+            llaisys::core::context().runtime().api()->memcpy_sync(
+                &next, max_idx->data(), sizeof(int64_t), LLAISYS_MEMCPY_D2H);
+        }
         model->cached_len += seq_len;
         return next;
     }
@@ -215,4 +240,3 @@ __C {
     //     out->tensor->load(x->data());
     // }
 }
-

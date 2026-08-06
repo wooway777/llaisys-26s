@@ -46,7 +46,7 @@ void destroyStream(llaisysStream_t stream) {
     ASSERT(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess, "destroyStream failed");
 }
 void streamSynchronize(llaisysStream_t stream) {
-    ASSERT(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(&stream)) == cudaSuccess, "destroyStream failed");
+    ASSERT(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess, "streamSynchronize failed");
 }
 
 void *mallocDevice(size_t size) {

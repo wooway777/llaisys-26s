@@ -1,7 +1,7 @@
 -- NVIDIA CUDA device support
 -- Included from xmake.lua when --nv-gpu=y is set (defines ENABLE_NVIDIA_API)
 
-local cuda_dir = "/usr/local/cuda-13.3"
+local cuda_dir = os.getenv("CUDA_PATH") or os.getenv("CUDA_HOME") or "/usr/local/cuda"
 
 target("llaisys-device-nvidia")
     set_kind("static")
@@ -16,7 +16,7 @@ target("llaisys-device-nvidia")
     add_includedirs(cuda_dir .. "/include")
     add_linkdirs(cuda_dir .. "/lib64")
     add_links("cudart")
-    add_cuflags("-std=c++17", "-arch=sm_89", "-Xcompiler=-fPIC")
+    add_cuflags("-std=c++17", "-arch=sm_90", "-Xcompiler=-fPIC")
 
     add_files("../src/device/nvidia/*.cu")
 
@@ -38,7 +38,7 @@ target("llaisys-ops-cuda")
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
     add_includedirs(cuda_dir .. "/include")
-    add_cuflags("-std=c++17", "-arch=sm_89", "-Xcompiler=-fPIC")
+    add_cuflags("-std=c++17", "-arch=sm_90", "-Xcompiler=-fPIC")
     add_files("../src/ops/*/nvidia/*.cu")
     on_install(function (target) end)
 target_end()
