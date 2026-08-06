@@ -2,6 +2,15 @@ import llaisys
 import torch
 
 
+def skip_if_no_device(device_name: str) -> bool:
+    ndev = llaisys.RuntimeAPI(llaisys_device(device_name)).get_device_count()
+    if ndev == 0:
+        print(f"Found 0 {device_name} devices")
+        print("     Skipped")
+        return True
+    return False
+
+
 def random_tensor(
     shape, dtype_name, device_name, device_id=0, scale=None, bias=None
 ) -> tuple[torch.Tensor, llaisys.Tensor]:
@@ -191,8 +200,8 @@ def torch_device(device_name: str, device_id=0):
     elif device_name == "moore":
         try:
             import torch_musa  # noqa: F401
-        except ImportError:
-            pass
+        except ImportError as exc:
+            raise RuntimeError("torch_musa is required to create Moore/MUSA torch tensors") from exc
         return torch.device(f"musa:{device_id}")
     else:
         raise ValueError(f"Unsupported device name: {device_name}")

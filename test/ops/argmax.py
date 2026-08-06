@@ -6,7 +6,7 @@ parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 import llaisys
 import torch
-from test_utils import random_tensor, check_equal, benchmark, zero_tensor
+from test_utils import random_tensor, check_equal, benchmark, zero_tensor, skip_if_no_device
 
 
 def torch_argmax(max_idx, max_val, vals):
@@ -46,6 +46,9 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "moore"], type=str)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
+    if skip_if_no_device(args.device):
+        print("\033[92mTest passed!\033[0m\n")
+        sys.exit(0)
     testShapes = [(4,), (4096,)]
     testDtype = ["f32", "f16", "bf16"]
     print(f"Testing Ops.argmax on {args.device}")

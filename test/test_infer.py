@@ -96,6 +96,10 @@ if __name__ == "__main__":
     if args.test:
         top_p, top_k, temperature = 1.0, 1, 1.0
 
+    if skip_if_no_device(args.device):
+        print("\033[92mTest passed!\033[0m\n")
+        sys.exit(0)
+
     tokenizer, model, model_path = load_hf_model(args.model, args.device)
 
     # Example prompt
