@@ -23,51 +23,51 @@ void self_attention_(
 
     const size_t heads_per_kv_head = num_heads / num_kv_heads;
     const size_t cached_len = total_len - query_len;
-    std::vector<float> scores(total_len);
-    std::vector<float> output(value_dim);
 
-    for (size_t query_pos = 0; query_pos < query_len; ++query_pos) {
+#pragma omp parallel for
+    for (int64_t qh = 0; qh < static_cast<int64_t>(query_len * num_heads); ++qh) {
+        const size_t query_pos = static_cast<size_t>(qh) / num_heads;
+        const size_t head = static_cast<size_t>(qh) % num_heads;
         const size_t last_key_pos = cached_len + query_pos;
+        const size_t kv_head = head / heads_per_kv_head;
+        const T *query = q + (query_pos * num_heads + head) * head_dim;
+        std::vector<float> scores(total_len);
+        std::vector<float> output(value_dim);
+        float max_score = -std::numeric_limits<float>::infinity();
 
-        for (size_t head = 0; head < num_heads; ++head) {
-            const size_t kv_head = head / heads_per_kv_head;
-            const T *query = q + (query_pos * num_heads + head) * head_dim;
-            float max_score = -std::numeric_limits<float>::infinity();
+        for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
+            const T *key = k + (key_pos * num_kv_heads + kv_head) * head_dim;
+            float score = 0.0f;
 
-            for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
-                const T *key = k + (key_pos * num_kv_heads + kv_head) * head_dim;
-                float score = 0.0f;
-
-                for (size_t dim = 0; dim < head_dim; ++dim) {
-                    score += llaisys::utils::cast<float>(query[dim])
-                             * llaisys::utils::cast<float>(key[dim]);
-                }
-
-                score *= scale;
-                scores[key_pos] = score;
-                max_score = std::max(max_score, score);
+            for (size_t dim = 0; dim < head_dim; ++dim) {
+                score += llaisys::utils::cast<float>(query[dim])
+                         * llaisys::utils::cast<float>(key[dim]);
             }
 
-            float exp_sum = 0.0f;
-            for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
-                scores[key_pos] = std::exp(scores[key_pos] - max_score);
-                exp_sum += scores[key_pos];
-            }
+            score *= scale;
+            scores[key_pos] = score;
+            max_score = std::max(max_score, score);
+        }
 
-            std::fill(output.begin(), output.end(), 0.0f);
-            for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
-                const float probability = scores[key_pos] / exp_sum;
-                const T *value = v + (key_pos * num_kv_heads + kv_head) * value_dim;
+        float exp_sum = 0.0f;
+        for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
+            scores[key_pos] = std::exp(scores[key_pos] - max_score);
+            exp_sum += scores[key_pos];
+        }
 
-                for (size_t dim = 0; dim < value_dim; ++dim) {
-                    output[dim] += probability * llaisys::utils::cast<float>(value[dim]);
-                }
-            }
+        std::fill(output.begin(), output.end(), 0.0f);
+        for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
+            const float probability = scores[key_pos] / exp_sum;
+            const T *value = v + (key_pos * num_kv_heads + kv_head) * value_dim;
 
-            T *result = attn_val + (query_pos * num_heads + head) * value_dim;
             for (size_t dim = 0; dim < value_dim; ++dim) {
-                result[dim] = llaisys::utils::cast<T>(output[dim]);
+                output[dim] += probability * llaisys::utils::cast<float>(value[dim]);
             }
+        }
+
+        T *result = attn_val + (query_pos * num_heads + head) * value_dim;
+        for (size_t dim = 0; dim < value_dim; ++dim) {
+            result[dim] = llaisys::utils::cast<T>(output[dim]);
         }
     }
 }

@@ -115,6 +115,10 @@ target("llaisys")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
 
+    if not is_plat("windows") then
+        add_syslinks("gomp")
+    end
+
     if has_config("nv-gpu") then
         add_rules("cuda")  -- 触发 devlink（llaisys 是 shared，会执行 device-link）
         add_linkdirs("/usr/local/cuda/lib64")

@@ -13,9 +13,10 @@ void rms_norm_(
     size_t row_size,
     float eps) {
 
-    for (size_t row = 0; row < rows; ++row) {
-        const T *in_row = in + row * row_size;
-        T *out_row = out + row * row_size;
+#pragma omp parallel for
+    for (int64_t row = 0; row < static_cast<int64_t>(rows); ++row) {
+        const T *in_row = in + static_cast<size_t>(row) * row_size;
+        T *out_row = out + static_cast<size_t>(row) * row_size;
         float square_sum = 0.0f;
 
         for (size_t col = 0; col < row_size; ++col) {

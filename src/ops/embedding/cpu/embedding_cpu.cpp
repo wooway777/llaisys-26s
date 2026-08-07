@@ -15,16 +15,20 @@ void embedding_(
     size_t embedding_dim,
     size_t vocab_size) {
 
+    // 先串行检查越界（OpenMP 区域内不能安全抛异常）
     for (size_t i = 0; i < num_indices; ++i) {
         int64_t row = index[i];
-
         if (row < 0 || static_cast<size_t>(row) >= vocab_size) {
             throw std::out_of_range("Embedding index out of range.");
         }
+    }
 
+#pragma omp parallel for
+    for (int64_t i = 0; i < static_cast<int64_t>(num_indices); ++i) {
+        const size_t row = static_cast<size_t>(index[i]);
         std::memcpy(
-            out + i * embedding_dim,
-            weight + static_cast<size_t>(row) * embedding_dim,
+            out + static_cast<size_t>(i) * embedding_dim,
+            weight + row * embedding_dim,
             embedding_dim * sizeof(T)
         );
     }

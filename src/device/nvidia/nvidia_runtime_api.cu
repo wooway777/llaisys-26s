@@ -23,7 +23,9 @@ namespace runtime_api {
 int getDeviceCount() {
     int n = 0;
     cudaError_t err = cudaGetDeviceCount(&n);
-    ASSERT(err == cudaSuccess, "cudaGetDeviceCount failed");
+    if (err != cudaSuccess) {
+        return 0; // 无 CUDA 设备/驱动不可用：视为 0 个设备，由上层跳过
+    }
     return n;
 }
 

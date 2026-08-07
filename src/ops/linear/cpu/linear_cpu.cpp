@@ -12,11 +12,14 @@ void linear_(
     size_t in_features,
     size_t out_features) {
 
-    for (size_t batch = 0; batch < batch_size; ++batch) {
+#pragma omp parallel for
+    for (int64_t idx = 0; idx < static_cast<int64_t>(batch_size * out_features); ++idx) {
+        const size_t batch = static_cast<size_t>(idx) / out_features;
+        const size_t out_feature = static_cast<size_t>(idx) % out_features;
         const T *in_row = in + batch * in_features;
         T *out_row = out + batch * out_features;
 
-        for (size_t out_feature = 0; out_feature < out_features; ++out_feature) {
+        {
             const T *weight_row = weight + out_feature * in_features;
             float value = bias == nullptr
                               ? 0.0f

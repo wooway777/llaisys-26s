@@ -17,13 +17,14 @@ void rope_(
 
     const size_t half_dim = head_dim / 2;
 
-    for (size_t seq = 0; seq < seq_len; ++seq) {
+#pragma omp parallel for
+    for (int64_t sh = 0; sh < static_cast<int64_t>(seq_len * num_heads); ++sh) {
+        const size_t seq = static_cast<size_t>(sh) / num_heads;
+        const size_t head = static_cast<size_t>(sh) % num_heads;
         const float position = static_cast<float>(pos_ids[seq]);
+        const size_t vector_offset = (seq * num_heads + head) * head_dim;
 
-        for (size_t head = 0; head < num_heads; ++head) {
-            const size_t vector_offset = (seq * num_heads + head) * head_dim;
-
-            for (size_t dim = 0; dim < half_dim; ++dim) {
+        for (size_t dim = 0; dim < half_dim; ++dim) {
                 const float exponent = 2.0f * static_cast<float>(dim)
                                        / static_cast<float>(head_dim);
                 const float angle = position / std::pow(theta, exponent);
@@ -35,7 +36,6 @@ void rope_(
                 out[vector_offset + dim] = llaisys::utils::cast<T>(a * cos_value - b * sin_value);
                 out[vector_offset + half_dim + dim] = llaisys::utils::cast<T>(b * cos_value + a * sin_value);
             }
-        }
     }
 }
 
