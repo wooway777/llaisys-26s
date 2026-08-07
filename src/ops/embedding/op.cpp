@@ -5,6 +5,10 @@
 
 #include "cpu/embedding_cpu.hpp"
 
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/embedding_nvidia.cuh"
+#endif
+
 namespace llaisys::ops {
 void embedding(tensor_t out, tensor_t index, tensor_t weight) {
     // 所有张量必须位于相同设备。
@@ -69,8 +73,14 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::embedding(
+        out->data(),
+        index->data(),
+        weight->data(),
+        index->numel(),
+        weight->shape()[0],
+        weight->shape()[1],
+        weight->elementSize());
 #endif
 
     default:
