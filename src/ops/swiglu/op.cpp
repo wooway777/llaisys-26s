@@ -5,6 +5,10 @@
 
 #include "cpu/swiglu_cpu.hpp"
 
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/swiglu_cuda.hpp"
+#endif
+
 namespace llaisys::ops {
 void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
     CHECK_SAME_DEVICE(out, gate, up);
@@ -19,6 +23,11 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
     }
 
     llaisys::core::context().setDevice(out->deviceType(), out->deviceId());
+#ifdef ENABLE_NVIDIA_API
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
+        return nvidia::swiglu(out->data(), gate->data(), up->data(), out->dtype(), out->numel());
+    }
+#endif
     EXCEPTION_UNSUPPORTED_DEVICE;
 }
 } // namespace llaisys::ops

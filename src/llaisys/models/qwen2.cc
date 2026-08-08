@@ -70,6 +70,17 @@ tensor_t copy_handle(llaisysTensor_t handle) {
     return handle ? handle->tensor : tensor_t();
 }
 
+// Device-aware copies that resolve to plain memcpy on CPU.
+void copy_to_device(Qwen2Model &model, void *dst, const void *src, size_t bytes) {
+    llaisys::core::context().setDevice(model.device, model.device_id);
+    llaisys::core::context().runtime().api()->memcpy_sync(dst, src, bytes, LLAISYS_MEMCPY_H2D);
+}
+
+void copy_device_to_device(Qwen2Model &model, void *dst, const void *src, size_t bytes) {
+    llaisys::core::context().setDevice(model.device, model.device_id);
+    llaisys::core::context().runtime().api()->memcpy_sync(dst, src, bytes, LLAISYS_MEMCPY_D2D);
+}
+
 std::vector<tensor_t> copy_handles(const llaisysTensor_t *handles, size_t count) {
     std::vector<tensor_t> result;
     result.reserve(count);
@@ -104,8 +115,8 @@ void ensure_cache_capacity(Qwen2Model &model, size_t needed) {
         tensor_t new_v =
             make_tensor(model, {new_capacity, model.meta.nkvh, model.meta.dh}, model.meta.dtype);
         if (model.k_cache[layer]) {
-            std::memcpy(new_k->data(), model.k_cache[layer]->data(), bytes_to_copy);
-            std::memcpy(new_v->data(), model.v_cache[layer]->data(), bytes_to_copy);
+            copy_device_to_device(model, new_k->data(), model.k_cache[layer]->data(), bytes_to_copy);
+            copy_device_to_device(model, new_v->data(), model.v_cache[layer]->data(), bytes_to_copy);
         }
         model.k_cache[layer] = new_k;
         model.v_cache[layer] = new_v;
@@ -136,14 +147,15 @@ int64_t forward(Qwen2Model &model, const int64_t *token_ids, size_t token_count,
 
     tensor_t token_tensor =
         make_tensor(model, {token_count}, LLAISYS_DTYPE_I64);
-    std::memcpy(token_tensor->data(), token_ids, token_count * sizeof(int64_t));
+    copy_to_device(model, token_tensor->data(), token_ids, token_count * sizeof(int64_t));
 
     tensor_t positions =
         make_tensor(model, {token_count}, LLAISYS_DTYPE_I64);
-    auto *position_data = reinterpret_cast<int64_t *>(positions->data());
+    std::vector<int64_t> host_positions(token_count);
     for (size_t i = 0; i < token_count; i++) {
-        position_data[i] = static_cast<int64_t>(base_position + i);
+        host_positions[i] = static_cast<int64_t>(base_position + i);
     }
+    copy_to_device(model, positions->data(), host_positions.data(), token_count * sizeof(int64_t));
 
     tensor_t hidden =
         make_tensor(model, {token_count, hidden_size}, model.meta.dtype);
@@ -178,14 +190,14 @@ int64_t forward(Qwen2Model &model, const int64_t *token_ids, size_t token_count,
         const size_t elements_per_token = kv_heads * head_dim;
         const size_t cache_bytes =
             token_count * elements_per_token * model.k_cache[layer]->elementSize();
-        std::memcpy(model.k_cache[layer]->data() +
-                        model.cache_length * elements_per_token *
-                            model.k_cache[layer]->elementSize(),
-                    k_rope->data(), cache_bytes);
-        std::memcpy(model.v_cache[layer]->data() +
-                        model.cache_length * elements_per_token *
-                            model.v_cache[layer]->elementSize(),
-                    v_view->data(), cache_bytes);
+        std::byte *k_cache_dst = model.k_cache[layer]->data() +
+                                 model.cache_length * elements_per_token *
+                                     model.k_cache[layer]->elementSize();
+        std::byte *v_cache_dst = model.v_cache[layer]->data() +
+                                 model.cache_length * elements_per_token *
+                                     model.v_cache[layer]->elementSize();
+        copy_device_to_device(model, k_cache_dst, k_rope->data(), cache_bytes);
+        copy_device_to_device(model, v_cache_dst, v_view->data(), cache_bytes);
 
         tensor_t k_active =
             model.k_cache[layer]->slice(0, 0, model.cache_length + token_count);
@@ -247,7 +259,12 @@ int64_t forward(Qwen2Model &model, const int64_t *token_ids, size_t token_count,
         make_tensor(model, {1}, model.meta.dtype);
     llaisys::ops::argmax(max_index, max_value, last_logits);
 
-    return *reinterpret_cast<int64_t *>(max_index->data());
+    // argmax writes into device memory on CUDA; bring the result back to the host.
+    int64_t result = 0;
+    llaisys::core::context().setDevice(model.device, model.device_id);
+    llaisys::core::context().runtime().api()->memcpy_sync(
+        &result, max_index->data(), sizeof(int64_t), LLAISYS_MEMCPY_D2H);
+    return result;
 }
 
 } // namespace

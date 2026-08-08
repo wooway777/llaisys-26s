@@ -225,7 +225,12 @@ tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
 }
 
 void Tensor::load(const void *src_) {
-    std::memcpy(data(), src_, numel() * elementSize());
+    if (deviceType() == LLAISYS_DEVICE_CPU) {
+        std::memcpy(data(), src_, numel() * elementSize());
+    } else {
+        core::context().runtime().api()->memcpy_sync(
+            data(), src_, numel() * elementSize(), LLAISYS_MEMCPY_H2D);
+    }
 }
 
 tensor_t Tensor::contiguous() const {

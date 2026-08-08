@@ -5,6 +5,10 @@
 
 #include "cpu/linear_cpu.hpp"
 
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/linear_cuda.hpp"
+#endif
+
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
     CHECK_SAME_DEVICE(out, in, weight);
@@ -32,6 +36,13 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
     }
 
     llaisys::core::context().setDevice(out->deviceType(), out->deviceId());
+#ifdef ENABLE_NVIDIA_API
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
+        return nvidia::linear(out->data(), in->data(), weight->data(),
+                              bias ? bias->data() : nullptr, out->dtype(),
+                              in->shape()[0], in->shape()[1], weight->shape()[0]);
+    }
+#endif
     EXCEPTION_UNSUPPORTED_DEVICE;
 }
 } // namespace llaisys::ops
