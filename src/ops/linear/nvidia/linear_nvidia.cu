@@ -6,50 +6,60 @@
 
 namespace {
 constexpr int kTileM = 256; // 每个 block 处理的输出维度 m 个数
+constexpr int kTileB = 8;   // 每个 block 同时处理的 batch 行数(共享 weight 切片)
 constexpr int kTileN = 32;  // 内层归约 tile 大小
 constexpr int kPad = 1;     // s_w 行 padding,避免 shared memory bank conflict
 } // namespace
 
 // 共享内存 tiling 版 linear:out[b][m] = Σ_n in[b][n] * W[m][n] (+ bias[m])
 //
-// naive 版本中每个线程独立读 weight[m][*],warp 内 m 连续 → 地址步长为
-// in_features*sizeof(T)(16KB),每个 cache line 只用到 4/8 字节,带宽利用率极低。
-// 本版本把 weight 与 in 按 tile 以 coalesced 方式读入共享内存再累加:
-//   - 每个 block 处理一行 b 的 TILE_M 个输出 m;
-//   - 内层循环按 TILE_N 分块,先加载 in[b][n0:n0+TILE_N] 与
-//     weight[m0:m0+TILE_M][n0:n0+TILE_N] 到 shared memory(全局读全部连续),
-//     再做 TILE_N 次 FMA;
-//   - s_w 每行 padding 1 个 float,使 warp 内线程读 s_w[tid][n] 时无 bank conflict。
+// 第一版 tiling 每个 block 只处理一行 b,导致 weight 切片(256×4096)被
+// 每个 batch 行重复加载,全局读取量膨胀 ~512 倍。本版本每个 block 同时
+// 处理 TILE_B 行 b × TILE_M 个 m,weight 切片在 block 内被 TILE_B 行复用,
+// 全局 weight 流量降为 1/TILE_B。
+//
+// 访存模式:
+//   - s_w / s_in 均以 coalesced 方式从 global 读入 shared memory;
+//   - 计算时 warp 内线程读 s_w[tid][n] 无 bank conflict(行 padding 1),
+//     读 s_in[bl][n] 为广播。
 template <typename T>
 __global__ void linear_kernel(T *out, const T *in, const T *weight, const T *bias,
                               size_t batch_size, size_t in_features, size_t out_features) {
     constexpr int TILE_M = kTileM;
+    constexpr int TILE_B = kTileB;
     constexpr int TILE_N = kTileN;
     constexpr int STRIDE = TILE_N + kPad; // 33
-    __shared__ float s_in[TILE_N];
     __shared__ float s_w[TILE_M * STRIDE];
+    __shared__ float s_in[TILE_B * TILE_N];
 
     const int tid = threadIdx.x;
     const size_t m_tiles = (out_features + TILE_M - 1) / TILE_M;
-    const size_t b = blockIdx.x / m_tiles;
+    const size_t b_tiles = (batch_size + TILE_B - 1) / TILE_B;
     const size_t mt = blockIdx.x % m_tiles;
+    const size_t bt = blockIdx.x / m_tiles;
     const size_t m0 = mt * TILE_M;
+    const size_t b0 = bt * TILE_B;
     const size_t m = m0 + static_cast<size_t>(tid);
 
-    const T *in_row = in + b * in_features;
+    float acc[TILE_B];
+#pragma unroll
+    for (int bl = 0; bl < TILE_B; ++bl)
+        acc[bl] = 0.0f;
 
-    float acc = 0.0f;
     const size_t n_tiles = (in_features + TILE_N - 1) / TILE_N;
     for (size_t nt = 0; nt < n_tiles; ++nt) {
         const size_t n0 = nt * TILE_N;
-        // in tile:TILE_N 个连续元素(仅前 TILE_N 个线程写)
-        if (tid < TILE_N) {
-            const size_t n = n0 + static_cast<size_t>(tid);
-            s_in[tid] = (n < in_features)
-                            ? llaisys::ops::nvidia::to_float(in_row[n])
-                            : 0.0f;
+        // in tile:TILE_B × TILE_N,coalesced,越界补 0
+        for (int i = tid; i < TILE_B * TILE_N; i += static_cast<int>(blockDim.x)) {
+            const int bl = i / TILE_N;
+            const int col = i % TILE_N;
+            const size_t bb = b0 + static_cast<size_t>(bl);
+            const size_t gn = n0 + static_cast<size_t>(col);
+            s_in[i] = (bb < batch_size && gn < in_features)
+                          ? llaisys::ops::nvidia::to_float(in[bb * in_features + gn])
+                          : 0.0f;
         }
-        // weight tile:TILE_M × TILE_N,coalesced 读入,越界补 0
+        // weight tile:TILE_M × TILE_N,coalesced,越界补 0
         for (int i = tid; i < TILE_M * TILE_N; i += static_cast<int>(blockDim.x)) {
             const int row = i / TILE_N;
             const int col = i % TILE_N;
@@ -62,16 +72,25 @@ __global__ void linear_kernel(T *out, const T *in, const T *weight, const T *bia
         }
         __syncthreads();
 #pragma unroll
-        for (int n = 0; n < TILE_N; ++n) {
-            acc += s_in[n] * s_w[tid * STRIDE + n];
+        for (int bl = 0; bl < TILE_B; ++bl) {
+#pragma unroll
+            for (int n = 0; n < TILE_N; ++n) {
+                acc[bl] += s_in[bl * TILE_N + n] * s_w[tid * STRIDE + n];
+            }
         }
         __syncthreads();
     }
 
     if (m < out_features) {
-        if (bias)
-            acc += llaisys::ops::nvidia::to_float(bias[m]);
-        out[b * out_features + m] = llaisys::ops::nvidia::from_float<T>(acc);
+        for (int bl = 0; bl < TILE_B; ++bl) {
+            const size_t b = b0 + static_cast<size_t>(bl);
+            if (b < batch_size) {
+                float v = acc[bl];
+                if (bias)
+                    v += llaisys::ops::nvidia::to_float(bias[m]);
+                out[b * out_features + m] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
     }
 }
 
@@ -82,7 +101,8 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             size_t in_features, size_t out_features) {
     const size_t block = kTileM;
     const size_t m_tiles = (out_features + kTileM - 1) / kTileM;
-    const size_t grid = batch_size * m_tiles;
+    const size_t b_tiles = (batch_size + kTileB - 1) / kTileB;
+    const size_t grid = b_tiles * m_tiles;
     switch (type) {
     case LLAISYS_DTYPE_F32:
         linear_kernel<<<grid, block>>>(reinterpret_cast<float *>(out),
