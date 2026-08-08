@@ -5,46 +5,56 @@
 #include <cuda_runtime.h>
 
 namespace {
-constexpr int kTileM = 256; // 每个 block 处理的输出维度 m 个数
-constexpr int kTileB = 8;   // 每个 block 同时处理的 batch 行数(共享 weight 切片)
+constexpr int kTileM = 128; // 每个 block 覆盖的输出维度 m 个数
+constexpr int kTileB = 32;  // 每个 block 覆盖的 batch 行数
 constexpr int kTileN = 32;  // 内层归约 tile 大小
+constexpr int kRM = 4;      // 每线程的 m 累加器数(register tiling)
+constexpr int kRB = 4;      // 每线程的 b 累加器数(register tiling)
 constexpr int kPad = 1;     // s_w 行 padding,避免 shared memory bank conflict
 } // namespace
 
-// 共享内存 tiling 版 linear:out[b][m] = Σ_n in[b][n] * W[m][n] (+ bias[m])
+// 共享内存 + 寄存器 tiling 版 linear:out[b][m] = Σ_n in[b][n] * W[m][n] (+ bias[m])
 //
-// 第一版 tiling 每个 block 只处理一行 b,导致 weight 切片(256×4096)被
-// 每个 batch 行重复加载,全局读取量膨胀 ~512 倍。本版本每个 block 同时
-// 处理 TILE_B 行 b × TILE_M 个 m,weight 切片在 block 内被 TILE_B 行复用,
-// 全局 weight 流量降为 1/TILE_B。
+// 演进:naive(每线程 1 输出,weight 步长 16KB 访问)→ smem tiling(每 block 1 行 b,
+// weight 重复加载)→ b_tile 复用(每 block 8 行 b)→ 本版本 register tiling。
 //
-// 访存模式:
-//   - s_w / s_in 均以 coalesced 方式从 global 读入 shared memory;
-//   - 计算时 warp 内线程读 s_w[tid][n] 无 bank conflict(行 padding 1),
-//     读 s_in[bl][n] 为广播。
+// 本版本每个 block 覆盖 kTileM(128) 个 m × kTileB(32) 行 b,线程布局:
+//   m_local = tid % 32(每线程负责 4 个 m:m_local + rm*32,rm∈[0,4))
+//   b_group = tid / 32(每线程负责 4 个 b:b_group*4 + rb,rb∈[0,4))
+// 每线程 16 个寄存器累加器。内层循环里每个 s_w 值被 4 个 b 的 FMA 复用、
+// 每个 s_in 值(广播)被 4 个 m 的 FMA 复用,shared memory 读从"每 FMA 2 次"
+// 降到"每 FMA 0.5 次",使 kernel 转为计算受限而不是 smem 带宽受限。
+//
+// 访存:smem 加载全部 coalesced;计算时 s_w 读 warp 内无 bank conflict
+// (m_local 连续 + 行 padding),s_in 读为广播。
 template <typename T>
 __global__ void linear_kernel(T *out, const T *in, const T *weight, const T *bias,
                               size_t batch_size, size_t in_features, size_t out_features) {
     constexpr int TILE_M = kTileM;
     constexpr int TILE_B = kTileB;
     constexpr int TILE_N = kTileN;
+    constexpr int RM = kRM;
+    constexpr int RB = kRB;
     constexpr int STRIDE = TILE_N + kPad; // 33
     __shared__ float s_w[TILE_M * STRIDE];
     __shared__ float s_in[TILE_B * TILE_N];
 
     const int tid = threadIdx.x;
+    const int m_local = tid % 32; // 0..31,warp 内连续
+    const int b_group = tid / 32; // 0..7
     const size_t m_tiles = (out_features + TILE_M - 1) / TILE_M;
     const size_t b_tiles = (batch_size + TILE_B - 1) / TILE_B;
     const size_t mt = blockIdx.x % m_tiles;
     const size_t bt = blockIdx.x / m_tiles;
     const size_t m0 = mt * TILE_M;
     const size_t b0 = bt * TILE_B;
-    const size_t m = m0 + static_cast<size_t>(tid);
 
-    float acc[TILE_B];
+    float acc[RM][RB];
 #pragma unroll
-    for (int bl = 0; bl < TILE_B; ++bl)
-        acc[bl] = 0.0f;
+    for (int rm = 0; rm < RM; ++rm)
+#pragma unroll
+        for (int rb = 0; rb < RB; ++rb)
+            acc[rm][rb] = 0.0f;
 
     const size_t n_tiles = (in_features + TILE_N - 1) / TILE_N;
     for (size_t nt = 0; nt < n_tiles; ++nt) {
@@ -71,24 +81,38 @@ __global__ void linear_kernel(T *out, const T *in, const T *weight, const T *bia
                     : 0.0f;
         }
         __syncthreads();
+
 #pragma unroll
-        for (int bl = 0; bl < TILE_B; ++bl) {
+        for (int n = 0; n < TILE_N; ++n) {
+            // s_in 广播:同一 b_group 内 32 线程读相同地址
+            float si[RB];
 #pragma unroll
-            for (int n = 0; n < TILE_N; ++n) {
-                acc[bl] += s_in[bl * TILE_N + n] * s_w[tid * STRIDE + n];
+            for (int rb = 0; rb < RB; ++rb)
+                si[rb] = s_in[(b_group * RB + rb) * TILE_N + n];
+#pragma unroll
+            for (int rm = 0; rm < RM; ++rm) {
+                // s_w:每线程的 4 行 m(m_local + rm*32),warp 内 m_local 连续
+                const float wv = s_w[(m_local + rm * 32) * STRIDE + n];
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb)
+                    acc[rm][rb] += wv * si[rb];
             }
         }
         __syncthreads();
     }
 
-    if (m < out_features) {
-        for (int bl = 0; bl < TILE_B; ++bl) {
-            const size_t b = b0 + static_cast<size_t>(bl);
-            if (b < batch_size) {
-                float v = acc[bl];
-                if (bias)
-                    v += llaisys::ops::nvidia::to_float(bias[m]);
-                out[b * out_features + m] = llaisys::ops::nvidia::from_float<T>(v);
+    // 写回:每线程 16 个输出,越界跳过
+    for (int rm = 0; rm < RM; ++rm) {
+        const size_t m = m0 + static_cast<size_t>(m_local + rm * 32);
+        if (m < out_features) {
+            for (int rb = 0; rb < RB; ++rb) {
+                const size_t b = b0 + static_cast<size_t>(b_group * RB + rb);
+                if (b < batch_size) {
+                    float v = acc[rm][rb];
+                    if (bias)
+                        v += llaisys::ops::nvidia::to_float(bias[m]);
+                    out[b * out_features + m] = llaisys::ops::nvidia::from_float<T>(v);
+                }
             }
         }
     }
@@ -99,10 +123,12 @@ namespace llaisys::ops::nvidia {
 void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             const std::byte *bias, llaisysDataType_t type, size_t batch_size,
             size_t in_features, size_t out_features) {
-    const size_t block = kTileM;
+    const size_t block = (kTileM / kRM) * (kTileB / kRB); // 32 × 8 = 256,与 kernel 内 tid 布局对应
     const size_t m_tiles = (out_features + kTileM - 1) / kTileM;
     const size_t b_tiles = (batch_size + kTileB - 1) / kTileB;
     const size_t grid = b_tiles * m_tiles;
+    if (grid == 0)
+        return; // 空矩阵:跳过 launch
     switch (type) {
     case LLAISYS_DTYPE_F32:
         linear_kernel<<<grid, block>>>(reinterpret_cast<float *>(out),
