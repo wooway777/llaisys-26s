@@ -333,6 +333,104 @@ __global__ void __launch_bounds__(kF32Threads, 6) linear_kernel_small(
     }
 }
 
+// decode 阶段 batch=1 的 GEMV:out[o] = Σ_f in[f] * W[o][f]。
+// 每 block 算 TILE_O 个输出(一个线程一个),smem 按 64 宽 K tile 复用 W。
+template <typename T>
+__device__ inline uint16_t to_wmma_bits(T v);
+__device__ inline void cp_async16(uint16_t *smem, const uint16_t *gmem);
+
+template <typename T, typename W>
+__global__ void __launch_bounds__(128) linear_gemv_kernel(
+    T *out, const T *in, const T *weight, const T *bias,
+    size_t in_features, size_t out_features) {
+    constexpr int TILE_O = 128;
+    constexpr int TILE_K = 64;
+    constexpr int STRIDE = TILE_K + 8; // 72:16B cp.async 对齐
+    constexpr int BLOCK = 128;
+    extern __shared__ __align__(16) uint16_t smem_gemv[];
+    uint16_t *s_w = smem_gemv;                         // [2][TILE_O*STRIDE]
+    uint16_t *s_in = smem_gemv + 2 * TILE_O * STRIDE;  // [2][TILE_K]
+
+    const int tid = threadIdx.x;
+    const size_t o = blockIdx.x * TILE_O + tid;
+    float acc = 0.0f;
+    const size_t o0 = blockIdx.x * TILE_O;
+    const bool o_full = o0 + TILE_O <= out_features;
+    const size_t k_tiles = (in_features + TILE_K - 1) / TILE_K;
+
+    auto load_tile = [&](int buf, size_t kt) {
+        const size_t k0 = kt * TILE_K;
+        const bool interior = o_full && k0 + TILE_K <= in_features;
+        if (interior) {
+            const uint16_t *gw =
+                reinterpret_cast<const uint16_t *>(weight) +
+                o0 * in_features + k0;
+#pragma unroll
+            for (int i = tid; i < TILE_O * (TILE_K / 8); i += BLOCK) {
+                const int row = i / (TILE_K / 8);
+                const int ch = i % (TILE_K / 8);
+                cp_async16(&s_w[buf * TILE_O * STRIDE + row * STRIDE + ch * 8],
+                           gw + row * in_features + ch * 8);
+            }
+            if (tid < TILE_K / 8) {
+                const uint16_t *gi =
+                    reinterpret_cast<const uint16_t *>(in) + k0;
+                cp_async16(&s_in[buf * TILE_K + tid * 8], gi + tid * 8);
+            }
+            asm volatile("cp.async.commit_group;\n");
+        } else {
+            for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+                const int row = i / TILE_K;
+                const int col = i % TILE_K;
+                const size_t go = o0 + row;
+                const size_t gk = k0 + col;
+                s_w[buf * TILE_O * STRIDE + row * STRIDE + col] =
+                    (go < out_features && gk < in_features)
+                        ? to_wmma_bits(weight[go * in_features + gk])
+                        : 0;
+            }
+            if (tid < TILE_K)
+                s_in[buf * TILE_K + tid] =
+                    (k0 + tid < in_features) ? to_wmma_bits(in[k0 + tid]) : 0;
+            asm volatile("cp.async.commit_group;\n");
+        }
+    };
+
+    load_tile(0, 0);
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next)
+            load_tile(nxt, kt + 1);
+        if (has_next)
+            asm volatile("cp.async.wait_group 1;\n");
+        else
+            asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
+        if (o < out_features) {
+            const W *wrow = reinterpret_cast<const W *>(
+                s_w + cur * TILE_O * STRIDE + tid * STRIDE);
+            const W *sin = reinterpret_cast<const W *>(s_in + cur * TILE_K);
+#pragma unroll
+            for (int k = 0; k < TILE_K; ++k)
+                acc += llaisys::ops::nvidia::to_float(wrow[k]) *
+                       llaisys::ops::nvidia::to_float(sin[k]);
+        }
+        __syncthreads();
+    }
+
+    if (o < out_features) {
+        if (bias)
+            acc += llaisys::ops::nvidia::to_float(bias[o]);
+        out[o] = llaisys::ops::nvidia::from_float<T>(acc);
+    }
+}
+
 // fp32 256 线程版:128x64 tile,每线程 4x8=32 累加器,3 blocks/SM => 24 warps。
 template <typename T>
 __global__ void __launch_bounds__(kF32Threads * 2, 3) linear_kernel_256(
@@ -2114,6 +2212,26 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
         }
         return;
     case LLAISYS_DTYPE_BF16:
+        if (batch_size == 1) {
+            const size_t gemv_grid = (out_features + 127) / 128;
+            constexpr size_t gemv_smem =
+                2 * 128 * 72 * sizeof(uint16_t) + 2 * 64 * sizeof(uint16_t);
+            static bool gemv_cfg = false;
+            if (!gemv_cfg) {
+                cudaFuncSetAttribute(
+                    linear_gemv_kernel<llaisys::bf16_t, __nv_bfloat16>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, gemv_smem);
+                gemv_cfg = true;
+            }
+            linear_gemv_kernel<llaisys::bf16_t, __nv_bfloat16>
+                <<<gemv_grid, 128, gemv_smem>>>(
+                    reinterpret_cast<llaisys::bf16_t *>(out),
+                    reinterpret_cast<const llaisys::bf16_t *>(in),
+                    reinterpret_cast<const llaisys::bf16_t *>(weight),
+                    reinterpret_cast<const llaisys::bf16_t *>(bias),
+                    in_features, out_features);
+            return;
+        }
         if (batch_size % (2 * kWG_TileB) == 0 && out_features % 32 == 0 &&
             in_features % 64 == 0 &&
             launch_wgmma_tma32_2m_linear<llaisys::bf16_t, llaisys::bf16_t,
@@ -2141,6 +2259,26 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             in_features, out_features);
         return;
     case LLAISYS_DTYPE_F16:
+        if (batch_size == 1) {
+            const size_t gemv_grid = (out_features + 127) / 128;
+            constexpr size_t gemv_smem =
+                2 * 128 * 72 * sizeof(uint16_t) + 2 * 64 * sizeof(uint16_t);
+            static bool gemv_cfg = false;
+            if (!gemv_cfg) {
+                cudaFuncSetAttribute(
+                    linear_gemv_kernel<llaisys::fp16_t, __half>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, gemv_smem);
+                gemv_cfg = true;
+            }
+            linear_gemv_kernel<llaisys::fp16_t, __half>
+                <<<gemv_grid, 128, gemv_smem>>>(
+                reinterpret_cast<llaisys::fp16_t *>(out),
+                reinterpret_cast<const llaisys::fp16_t *>(in),
+                reinterpret_cast<const llaisys::fp16_t *>(weight),
+                reinterpret_cast<const llaisys::fp16_t *>(bias),
+                in_features, out_features);
+            return;
+        }
         if (batch_size % (2 * kWG_TileB) == 0 && out_features % 32 == 0 &&
             in_features % 64 == 0 &&
             launch_wgmma_tma32_2m_linear<llaisys::fp16_t, llaisys::fp16_t,
