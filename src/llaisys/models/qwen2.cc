@@ -8,6 +8,9 @@
 #include <vector>
 #include "../../ops/add/op.hpp"
 #include "../../ops/linear/op.hpp"
+#ifdef ENABLE_METAX_API
+#include "../../ops/linear/metax/linear_metax.hpp"
+#endif
 #include "../../ops/rms_norm/op.hpp"
 #include "../../ops/rope/op.hpp"
 #include "../../ops/self_attention/op.hpp"
@@ -60,9 +63,29 @@ static void layer_forward(llaisys::tensor_t &x,
 
     // Attention
     llaisys::ops::rms_norm(h, x, w.attn_norm_w[layer]->tensor, meta.epsilon);
+#ifdef ENABLE_METAX_API
+    if (S == 1) {
+        // decode: 融合 q/k/v 投影, 单次 launch 并行执行
+        std::byte *qkv_outs[3] = {q->data(), k->data(), v->data()};
+        const std::byte *qkv_ws[3] = {w.attn_q_w[layer]->tensor->data(),
+                                      w.attn_k_w[layer]->tensor->data(),
+                                      w.attn_v_w[layer]->tensor->data()};
+        const std::byte *qkv_bs[3] = {w.attn_q_b[layer]->tensor->data(),
+                                      w.attn_k_b[layer]->tensor->data(),
+                                      w.attn_v_b[layer]->tensor->data()};
+        size_t qkv_of[3] = {meta.nh * meta.dh, meta.nkvh * meta.dh, meta.nkvh * meta.dh};
+        llaisys::ops::metax::linear_fused(qkv_outs, h->data(), qkv_ws, qkv_bs, qkv_of, 3,
+                                          meta.dtype, meta.hs);
+    } else {
+        llaisys::ops::linear(q, h, w.attn_q_w[layer]->tensor, w.attn_q_b[layer]->tensor);
+        llaisys::ops::linear(k, h, w.attn_k_w[layer]->tensor, w.attn_k_b[layer]->tensor);
+        llaisys::ops::linear(v, h, w.attn_v_w[layer]->tensor, w.attn_v_b[layer]->tensor);
+    }
+#else
     llaisys::ops::linear(q, h, w.attn_q_w[layer]->tensor, w.attn_q_b[layer]->tensor);
     llaisys::ops::linear(k, h, w.attn_k_w[layer]->tensor, w.attn_k_b[layer]->tensor);
     llaisys::ops::linear(v, h, w.attn_v_w[layer]->tensor, w.attn_v_b[layer]->tensor);
+#endif
 
     llaisys::ops::rope(q_rope, q3d, pos_ids, meta.theta);
     llaisys::ops::rope(k_rope, k3d, pos_ids, meta.theta);
@@ -79,8 +102,24 @@ static void layer_forward(llaisys::tensor_t &x,
 
     // FFN
     llaisys::ops::rms_norm(h, x, w.mlp_norm_w[layer]->tensor, meta.epsilon);
+#ifdef ENABLE_METAX_API
+    if (S == 1) {
+        // decode: 融合 gate/up 投影
+        std::byte *gu_outs[2] = {gate->data(), up->data()};
+        const std::byte *gu_ws[2] = {w.mlp_gate_w[layer]->tensor->data(),
+                                     w.mlp_up_w[layer]->tensor->data()};
+        const std::byte *gu_bs[2] = {nullptr, nullptr};
+        size_t gu_of[2] = {meta.di, meta.di};
+        llaisys::ops::metax::linear_fused(gu_outs, h->data(), gu_ws, gu_bs, gu_of, 2,
+                                          meta.dtype, meta.hs);
+    } else {
+        llaisys::ops::linear(gate, h, w.mlp_gate_w[layer]->tensor, nullptr);
+        llaisys::ops::linear(up, h, w.mlp_up_w[layer]->tensor, nullptr);
+    }
+#else
     llaisys::ops::linear(gate, h, w.mlp_gate_w[layer]->tensor, nullptr);
     llaisys::ops::linear(up, h, w.mlp_up_w[layer]->tensor, nullptr);
+#endif
     llaisys::ops::swiglu(gated, gate, up);
     llaisys::ops::linear(down, gated, w.mlp_down_w[layer]->tensor, nullptr);
     llaisys::ops::add(x, x, down);
