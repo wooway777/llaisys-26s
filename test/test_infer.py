@@ -1,5 +1,4 @@
 import gc
-from test_utils import *
 
 import argparse
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -7,11 +6,22 @@ import torch
 from huggingface_hub import snapshot_download
 import os
 import time
-import llaisys
 import sys
 import io
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+
+def torch_device(device_name):
+    if device_name == "cpu":
+        return torch.device("cpu")
+    return torch.device("cuda:0")
+
+
+def llaisys_device(device_name):
+    import llaisys
+    return llaisys.DeviceType.CPU if device_name == "cpu" else llaisys.DeviceType.NVIDIA
+
+
 
 
 def load_hf_model(model_path=None, device_name="cpu"):
@@ -26,7 +36,7 @@ def load_hf_model(model_path=None, device_name="cpu"):
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         torch_dtype=torch.bfloat16,
-        device_map=torch_device(device_name),
+        device_map=torch_device("cpu"),
         trust_remote_code=True,
     )
 
@@ -55,7 +65,9 @@ def hf_infer(
 
 
 def load_llaisys_model(model_path, device_name):
-    model = llaisys.models.Qwen2(model_path, llaisys_device(device_name))
+    import llaisys
+    from llaisys.models import Qwen2
+    model = Qwen2(model_path, llaisys_device(device_name))
     return model
 
 
