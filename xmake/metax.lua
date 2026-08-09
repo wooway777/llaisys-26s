@@ -17,6 +17,7 @@ rule("maca")
             "-offload-arch", "native",
             "--maca-path=" .. maca_dir,
             "-std=c++17",
+            "-O3",
             "-fPIC",
             "-I", path.join(os.projectdir(), "include"),
             "-c", sourcefile,
