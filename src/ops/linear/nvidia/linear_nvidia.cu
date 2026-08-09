@@ -2,6 +2,8 @@
 #include "../../../utils.hpp"
 #include "../../nvidia_common.cuh"
 
+#include <cuda.h>
+#include <cuda/barrier>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -14,14 +16,11 @@ constexpr int kRM = 8;      // 每线程的 m 累加器数(register tiling)
 constexpr int kRB = 8;      // 每线程的 b 累加器数(register tiling)
 constexpr int kPad = 1;     // s_w 行 padding,避免 shared memory bank conflict
 
-// ---- tensor-core (WMMA) 配置 ----
-constexpr int kTC_TileB = 128;  // 每 block 的 batch 行数
-constexpr int kTC_TileO = 128;  // 每 block 的输出维度数
-constexpr int kTC_TileK = 32;   // 每 block 的内层归约宽度
-constexpr int kTC_WarpsM = 4;   // 沿 batch 方向的 warp 数(128 行 / 32 = 4)
-constexpr int kTC_WarpsN = 2;   // 沿输出方向的 warp 数(128 列 / 64 = 2)
-constexpr int kTC_FragM = 2;    // 每 warp 在 batch 方向的 16x16 片段数
-constexpr int kTC_FragN = 4;    // 每 warp 在输出方向的 16x16 片段数
+// ---- Hopper WGMMA (sm_90a) 配置 ----
+constexpr int kWG_TileB = 64;   // 每 block 的 batch 行数 (WGMMA M)
+constexpr int kWG_TileO = 128;  // 每 block 的输出维度数 (WGMMA N)
+constexpr int kWG_TileK = 128;  // 每 stage 的 K 宽度
+constexpr int kWG_Threads = 128;
 } // namespace
 
 // 共享内存 + 寄存器 tiling 版 linear:out[b][m] = Σ_n in[b][n] * W[m][n] (+ bias[m])
@@ -142,103 +141,268 @@ __device__ inline void cp_async16(uint16_t *smem, const uint16_t *gmem) {
                  "l"(gmem));
 }
 
-// WMMA tensor-core GEMM:out[b][o] = Σ_f in[b][f] * weight[o][f] (+ bias[o])
+// epilogue 里把两个相邻 f16/bf16 输出打包成一次 32 位写
+template <typename T>
+__device__ inline void store_f16_pair(T *out, size_t idx, float a, float b,
+                                      const T *bias, size_t col) {
+    if (bias) {
+        a += llaisys::ops::nvidia::to_float(bias[col]);
+        b += llaisys::ops::nvidia::to_float(bias[col + 1]);
+    }
+    const uint16_t lo = llaisys::ops::nvidia::from_float<T>(a)._v;
+    const uint16_t hi = llaisys::ops::nvidia::from_float<T>(b)._v;
+    *reinterpret_cast<uint32_t *>(out + idx) =
+        static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+// WGMMA smem 描述符 (K-major, 无 swizzle 的 8 行交错布局)。
+// lbo_enc = 行数(64/128),对应 LBO = rows*16B;SBO 固定为 128B。
+template <typename W>
+__device__ __forceinline__ uint64_t wgmma_desc(const W *ptr, int lbo_enc) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    uint64_t desc = static_cast<uint64_t>(addr >> 4) & 0x3FFF;
+    desc |= static_cast<uint64_t>(lbo_enc) << 16;
+    desc |= static_cast<uint64_t>(8) << 32; // SBO: 128B
+    return desc;
+}
+
+// 128B swizzle (K-major) 描述符:TMA 写入的 swizzle 布局。
+// SBO 固定为 1024B(8 行一组);LBO 在 swizzle 模式下不使用(固定 1)。
+template <typename W>
+__device__ __forceinline__ uint64_t wgmma_swizzle_desc(const W *ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    uint64_t desc = static_cast<uint64_t>(addr >> 4) & 0x3FFF;
+    desc |= static_cast<uint64_t>(1) << 16;
+    desc |= static_cast<uint64_t>(64) << 32;
+    desc |= static_cast<uint64_t>(1) << 62;
+    return desc;
+}
+
+__device__ __forceinline__ void wgmma_fence() {
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void wgmma_commit() {
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void wgmma_wait() {
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void wgmma_mma128(float (&d)[8][8], uint64_t da, uint64_t db) {
+    if constexpr (IS_BF16) {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15,  "
+            " %16,  %17,  %18,  %19,  %20,  %21,  %22,  %23,  "
+            " %24,  %25,  %26,  %27,  %28,  %29,  %30,  %31,  "
+            " %32,  %33,  %34,  %35,  %36,  %37,  %38,  %39,  "
+            " %40,  %41,  %42,  %43,  %44,  %45,  %46,  %47,  "
+            " %48,  %49,  %50,  %51,  %52,  %53,  %54,  %55,  "
+            " %56,  %57,  %58,  %59,  %60,  %61,  %62,  %63},"
+            " %64, %65, %66, %67, %68, %69, %70;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]), "+f"(d[2][0]), "+f"(d[2][1]),
+              "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
+              "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]),
+              "+f"(d[3][6]), "+f"(d[3][7]), "+f"(d[4][0]), "+f"(d[4][1]), "+f"(d[4][2]), "+f"(d[4][3]),
+              "+f"(d[4][4]), "+f"(d[4][5]), "+f"(d[4][6]), "+f"(d[4][7]), "+f"(d[5][0]), "+f"(d[5][1]),
+              "+f"(d[5][2]), "+f"(d[5][3]), "+f"(d[5][4]), "+f"(d[5][5]), "+f"(d[5][6]), "+f"(d[5][7]),
+              "+f"(d[6][0]), "+f"(d[6][1]), "+f"(d[6][2]), "+f"(d[6][3]), "+f"(d[6][4]), "+f"(d[6][5]),
+              "+f"(d[6][6]), "+f"(d[6][7]), "+f"(d[7][0]), "+f"(d[7][1]), "+f"(d[7][2]), "+f"(d[7][3]),
+              "+f"(d[7][4]), "+f"(d[7][5]), "+f"(d[7][6]), "+f"(d[7][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    } else {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15,  "
+            " %16,  %17,  %18,  %19,  %20,  %21,  %22,  %23,  "
+            " %24,  %25,  %26,  %27,  %28,  %29,  %30,  %31,  "
+            " %32,  %33,  %34,  %35,  %36,  %37,  %38,  %39,  "
+            " %40,  %41,  %42,  %43,  %44,  %45,  %46,  %47,  "
+            " %48,  %49,  %50,  %51,  %52,  %53,  %54,  %55,  "
+            " %56,  %57,  %58,  %59,  %60,  %61,  %62,  %63},"
+            " %64, %65, %66, %67, %68, %69, %70;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]), "+f"(d[2][0]), "+f"(d[2][1]),
+              "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
+              "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]),
+              "+f"(d[3][6]), "+f"(d[3][7]), "+f"(d[4][0]), "+f"(d[4][1]), "+f"(d[4][2]), "+f"(d[4][3]),
+              "+f"(d[4][4]), "+f"(d[4][5]), "+f"(d[4][6]), "+f"(d[4][7]), "+f"(d[5][0]), "+f"(d[5][1]),
+              "+f"(d[5][2]), "+f"(d[5][3]), "+f"(d[5][4]), "+f"(d[5][5]), "+f"(d[5][6]), "+f"(d[5][7]),
+              "+f"(d[6][0]), "+f"(d[6][1]), "+f"(d[6][2]), "+f"(d[6][3]), "+f"(d[6][4]), "+f"(d[6][5]),
+              "+f"(d[6][6]), "+f"(d[6][7]), "+f"(d[7][0]), "+f"(d[7][1]), "+f"(d[7][2]), "+f"(d[7][3]),
+              "+f"(d[7][4]), "+f"(d[7][5]), "+f"(d[7][6]), "+f"(d[7][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void wgmma_mma64(float (&d)[4][8], uint64_t da, uint64_t db) {
+    if constexpr (IS_BF16) {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15,  "
+            " %16,  %17,  %18,  %19,  %20,  %21,  %22,  %23,  "
+            " %24,  %25,  %26,  %27,  %28,  %29,  %30,  %31},"
+            " %32, %33, %34, %35, %36, %37, %38;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]), "+f"(d[2][0]), "+f"(d[2][1]),
+              "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
+              "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]),
+              "+f"(d[3][6]), "+f"(d[3][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    } else {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15,  "
+            " %16,  %17,  %18,  %19,  %20,  %21,  %22,  %23,  "
+            " %24,  %25,  %26,  %27,  %28,  %29,  %30,  %31},"
+            " %32, %33, %34, %35, %36, %37, %38;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]), "+f"(d[2][0]), "+f"(d[2][1]),
+              "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
+              "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]),
+              "+f"(d[3][6]), "+f"(d[3][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void wgmma_mma32(float (&d)[2][8], uint64_t da, uint64_t db) {
+    if constexpr (IS_BF16) {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15},"
+            " %16, %17, %18, %19, %20, %21, %22;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    } else {
+        asm volatile(
+            "{\n"
+            "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
+            "{%0,   %1,   %2,   %3,   %4,   %5,   %6,   %7,   "
+            " %8,   %9,   %10,  %11,  %12,  %13,  %14,  %15},"
+            " %16, %17, %18, %19, %20, %21, %22;\n"
+            "}\n"
+            : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]),
+              "+f"(d[0][6]), "+f"(d[0][7]), "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+              "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7])
+            : "l"(da), "l"(db), "n"(1), "n"(1), "n"(1), "n"(0), "n"(0));
+    }
+}
+
+// Hopper WGMMA GEMM:out[b][o] = Σ_f in[b][f] * weight[o][f] (+ bias[o])
 //
-// D = in * weight^T 是标准的 row-major A × col-major B 矩阵乘,因此输出
-// 不需要转置:matrix_a 片段从 in(按 batch 连续)加载,matrix_b 片段以
-// col-major 语义直接加载 weight(weight 的 row-major 布局恰好就是
-// weight^T 的 col-major 布局)。累加器保持 FP32,与 cuBLAS 的 f16/bf16
-// GEMM 精度行为一致。
-template <typename T, typename W>
-__global__ void __launch_bounds__(256, 2) linear_mma_kernel(
+// A/B 以 K-major 无 swizzle 的 "8 行交错" 布局写入 smem:
+//   A(64xK): dst = (row&7)*8 + (ch)*512 + (row>>3)*64   (元素)
+//   B(128xK):dst = (row&7)*8 + (ch)*1024 + (row>>3)*64
+// 描述符 LBO = rows*16B,SBO = 128B,layout type = 0。
+// 每 stage 发 8 条 m64n128k16 WGMMA,FP32 累加。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads, 2) linear_wgmma_kernel(
     T *out, const T *in, const T *weight, const T *bias,
     size_t batch_size, size_t in_features, size_t out_features) {
-    constexpr int TILE_B = kTC_TileB;
-    constexpr int TILE_O = kTC_TileO;
-    constexpr int TILE_K = kTC_TileK;
-    constexpr int WARPS_M = kTC_WarpsM;
-    constexpr int WARPS_N = kTC_WarpsN;
-    constexpr int FRAG_M = kTC_FragM;
-    constexpr int FRAG_N = kTC_FragN;
-    constexpr int BLOCK = WARPS_M * WARPS_N * 32;
-    constexpr int WMMA = 16;
+    constexpr int TILE_B = kWG_TileB;
+    constexpr int TILE_O = kWG_TileO;
+    constexpr int TILE_K = 64;
+    constexpr int BLOCK = kWG_Threads;
+    constexpr int NBUF = 2;
 
-    __shared__ uint16_t s_in[2][TILE_B * TILE_K];
-    __shared__ uint16_t s_w[2][TILE_O * TILE_K];
-    // 每个 warp 一块 16x16 的 epilogue 中转区(FP32 累加 -> 类型转换 + bias)
-    __shared__ float s_c[WARPS_M * WARPS_N][WMMA * WMMA];
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *s_in = smem;
+    uint16_t *s_w = smem + NBUF * TILE_B * TILE_K;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int wm = warp / WARPS_N;
-    const int wn = warp % WARPS_N;
 
     const size_t o_tiles = (out_features + TILE_O - 1) / TILE_O;
     const size_t bt = blockIdx.x / o_tiles;
     const size_t ot = blockIdx.x % o_tiles;
     const size_t b0 = bt * TILE_B;
     const size_t o0 = ot * TILE_O;
-
     const bool b_full = b0 + TILE_B <= batch_size;
     const bool o_full = o0 + TILE_O <= out_features;
 
-    using namespace nvcuda;
-    wmma::fragment<wmma::accumulator, WMMA, WMMA, WMMA, float> acc[FRAG_M][FRAG_N];
+    float acc[8][8];
 #pragma unroll
-    for (int i = 0; i < FRAG_M; ++i)
+    for (int i = 0; i < 8; ++i)
 #pragma unroll
-        for (int j = 0; j < FRAG_N; ++j)
-            wmma::fill_fragment(acc[i][j], 0.0f);
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
 
     const size_t k_tiles = (in_features + TILE_K - 1) / TILE_K;
 
-    // 加载第 kt 个 K-tile 到双缓冲的 buf。完整 tile 走 cp.async(与计算重叠),
-    // 越界 tile 回退到带边界判断的标量加载。
     auto load_tile = [&](int buf, size_t kt) {
         const size_t k0 = kt * TILE_K;
-        const bool interior =
-            b_full && o_full && k0 + TILE_K <= in_features;
-
+        const bool interior = b_full && o_full && k0 + TILE_K <= in_features;
         if (interior) {
             const uint16_t *gi =
                 reinterpret_cast<const uint16_t *>(in) + b0 * in_features + k0;
             const uint16_t *gw =
                 reinterpret_cast<const uint16_t *>(weight) + o0 * in_features + k0;
-#pragma unroll
+#pragma unroll 1
             for (int c = tid; c < TILE_B * (TILE_K / 8); c += BLOCK) {
-                const int row = c / (TILE_K / 8);
+                const int r = c / (TILE_K / 8);
                 const int ch = c % (TILE_K / 8);
-                cp_async16(s_in[buf] + row * TILE_K + ch * 8,
-                           gi + row * in_features + ch * 8);
-                cp_async16(s_w[buf] + row * TILE_K + ch * 8,
-                           gw + row * in_features + ch * 8);
+                const int dst = (r & 7) * 8 + ch * 512 + (r >> 3) * 64;
+                cp_async16(&s_in[buf * TILE_B * TILE_K + dst], gi + r * in_features + ch * 8);
             }
-            asm volatile("cp.async.commit_group;\n");
+#pragma unroll 1
+            for (int c = tid; c < TILE_O * (TILE_K / 8); c += BLOCK) {
+                const int r = c / (TILE_K / 8);
+                const int ch = c % (TILE_K / 8);
+                const int dst = (r & 7) * 8 + ch * 1024 + (r >> 3) * 64;
+                cp_async16(&s_w[buf * TILE_O * TILE_K + dst], gw + r * in_features + ch * 8);
+            }
         } else {
-            // in tile:TILE_B × TILE_K,coalesced,越界补 0
             for (int i = tid; i < TILE_B * TILE_K; i += BLOCK) {
-                const int bl = i / TILE_K;
-                const int kl = i % TILE_K;
-                const size_t gb = b0 + static_cast<size_t>(bl);
-                const size_t gk = k0 + static_cast<size_t>(kl);
-                s_in[buf][bl * TILE_K + kl] =
+                const int r = i / TILE_K;
+                const int col = i % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 512 + (r >> 3) * 64;
+                const size_t gb = b0 + static_cast<size_t>(r);
+                const size_t gk = k0 + static_cast<size_t>(col);
+                s_in[buf * TILE_B * TILE_K + dst] =
                     (gb < batch_size && gk < in_features)
                         ? to_wmma_bits(in[gb * in_features + gk])
                         : 0;
             }
-            // weight tile:TILE_O × TILE_K,coalesced,越界补 0
             for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
-                const int ol = i / TILE_K;
-                const int kl = i % TILE_K;
-                const size_t go = o0 + static_cast<size_t>(ol);
-                const size_t gk = k0 + static_cast<size_t>(kl);
-                s_w[buf][ol * TILE_K + kl] =
+                const int r = i / TILE_K;
+                const int col = i % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 1024 + (r >> 3) * 64;
+                const size_t go = o0 + static_cast<size_t>(r);
+                const size_t gk = k0 + static_cast<size_t>(col);
+                s_w[buf * TILE_O * TILE_K + dst] =
                     (go < out_features && gk < in_features)
                         ? to_wmma_bits(weight[go * in_features + gk])
                         : 0;
             }
         }
+        // 统一提交一组 cp.async(标量路径提交空组,保持 wait_group 计数一致)
+        asm volatile("cp.async.commit_group;\n");
     };
 
     load_tile(0, 0);
@@ -249,65 +413,1215 @@ __global__ void __launch_bounds__(256, 2) linear_mma_kernel(
         const int cur = static_cast<int>(kt & 1);
         const int nxt = cur ^ 1;
         const bool has_next = kt + 1 < k_tiles;
-        if (has_next)
-            load_tile(nxt, kt + 1); // 异步预取下一 tile,与当前计算重叠
-
-        __syncthreads();
-
-#pragma unroll
-        for (int kk = 0; kk < TILE_K; kk += WMMA) {
-            wmma::fragment<wmma::matrix_a, WMMA, WMMA, WMMA, W, wmma::row_major> a_frag[FRAG_M];
-#pragma unroll
-            for (int i = 0; i < FRAG_M; ++i)
-                wmma::load_matrix_sync(
-                    a_frag[i],
-                    reinterpret_cast<const W *>(s_in[cur] + (wm * FRAG_M * WMMA + i * WMMA) * TILE_K + kk),
-                    TILE_K);
-#pragma unroll
-            for (int j = 0; j < FRAG_N; ++j)
-            {
-                wmma::fragment<wmma::matrix_b, WMMA, WMMA, WMMA, W, wmma::col_major> b_frag;
-                wmma::load_matrix_sync(
-                    b_frag,
-                    reinterpret_cast<const W *>(s_w[cur] + (wn * FRAG_N * WMMA + j * WMMA) * TILE_K + kk),
-                    TILE_K);
-#pragma unroll
-                for (int i = 0; i < FRAG_M; ++i)
-                    wmma::mma_sync(acc[i][j], a_frag[i], b_frag, acc[i][j]);
-            }
+        if (has_next) {
+            if (kt >= 1)
+                wgmma_wait(); // nxt 缓冲的上一轮 WGMMA 必须完成才能被覆盖
+            load_tile(nxt, kt + 1);
         }
-
         if (has_next)
+            asm volatile("cp.async.wait_group 1;\n");
+        else
             asm volatile("cp.async.wait_group 0;\n");
         __syncthreads();
-    }
 
-    // epilogue:16x16 FP32 片段 -> smem -> 加 bias、转回目标类型、写全局。
-    // 中转区按 warp 隔离,只需 warp 内同步,不影响主循环。
+        wgmma_fence();
+        uint64_t da = wgmma_desc(
+            reinterpret_cast<const W *>(s_in + cur * TILE_B * TILE_K), TILE_B);
+        uint64_t db = wgmma_desc(
+            reinterpret_cast<const W *>(s_w + cur * TILE_O * TILE_K), TILE_O);
 #pragma unroll
-    for (int i = 0; i < FRAG_M; ++i) {
+        for (int kk = 0; kk < TILE_K / 16; ++kk) {
+            wgmma_mma128<IS_BF16>(acc, da, db);
+            da += TILE_B * 2;   // 每个 k16 前进 2*LBO(64 行 => 2*1024B)
+            db += TILE_O * 2;   // 每个 k16 前进 2*LBO(128 行 => 2*2048B)
+        }
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    // epilogue:WGMMA 累加器布局直接写全局,加 bias 并转回目标类型。
+    const int row = warp * 16 + lane / 4;
 #pragma unroll
-        for (int j = 0; j < FRAG_N; ++j) {
-            wmma::store_matrix_sync(&s_c[warp][0], acc[i][j], WMMA, wmma::mem_row_major);
-            __syncwarp();
-            const size_t row0 = b0 + static_cast<size_t>(wm * FRAG_M * WMMA + i * WMMA);
-            const size_t col0 = o0 + static_cast<size_t>(wn * FRAG_N * WMMA + j * WMMA);
-            for (int e = lane; e < WMMA * WMMA; e += 32) {
-                const size_t gb = row0 + static_cast<size_t>(e >> 4);
-                const size_t go = col0 + static_cast<size_t>(e & 15);
-                if (gb < batch_size && go < out_features) {
-                    float v = s_c[warp][e];
-                    if (bias)
-                        v += llaisys::ops::nvidia::to_float(bias[go]);
-                    out[gb * out_features + go] = llaisys::ops::nvidia::from_float<T>(v);
-                }
+    for (int w = 0; w < 8; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][0];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb0 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
             }
-            __syncwarp();
+            if (go0 + 1 < out_features) {
+                float v = acc[w][1];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb0 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][4];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb0 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][5];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb0 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+        if (gb1 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][2];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb1 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][3];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb1 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][6];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb1 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][7];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb1 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+    }
+}
+
+// 64x64 tile 变体:更小的 N 与更少累加器寄存器,换取更高 block 占用。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads, 3) linear_wgmma64_kernel(
+    T *out, const T *in, const T *weight, const T *bias,
+    size_t batch_size, size_t in_features, size_t out_features) {
+    constexpr int TILE_B = kWG_TileB;
+    constexpr int TILE_O = 64;
+    constexpr int TILE_K = kWG_TileK;
+    constexpr int BLOCK = kWG_Threads;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *s_in = smem;
+    uint16_t *s_w = smem + 2 * TILE_B * TILE_K;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t o_tiles = (out_features + TILE_O - 1) / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+    const bool b_full = b0 + TILE_B <= batch_size;
+    const bool o_full = o0 + TILE_O <= out_features;
+
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = (in_features + TILE_K - 1) / TILE_K;
+
+    auto load_tile = [&](int buf, size_t kt) {
+        const size_t k0 = kt * TILE_K;
+        const bool interior = b_full && o_full && k0 + TILE_K <= in_features;
+        if (interior) {
+            const uint16_t *gi =
+                reinterpret_cast<const uint16_t *>(in) + b0 * in_features + k0;
+            const uint16_t *gw =
+                reinterpret_cast<const uint16_t *>(weight) + o0 * in_features + k0;
+#pragma unroll
+            for (int c = tid; c < TILE_B * (TILE_K / 8); c += BLOCK) {
+                const int r = c / (TILE_K / 8);
+                const int ch = c % (TILE_K / 8);
+                const int dst = (r & 7) * 8 + ch * 512 + (r >> 3) * 64;
+                cp_async16(&s_in[buf * TILE_B * TILE_K + dst], gi + r * in_features + ch * 8);
+            }
+#pragma unroll
+            for (int c = tid; c < TILE_O * (TILE_K / 8); c += BLOCK) {
+                const int r = c / (TILE_K / 8);
+                const int ch = c % (TILE_K / 8);
+                const int dst = (r & 7) * 8 + ch * 512 + (r >> 3) * 64;
+                cp_async16(&s_w[buf * TILE_O * TILE_K + dst], gw + r * in_features + ch * 8);
+            }
+        } else {
+            for (int i = tid; i < TILE_B * TILE_K; i += BLOCK) {
+                const int r = i / TILE_K;
+                const int col = i % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 512 + (r >> 3) * 64;
+                const size_t gb = b0 + static_cast<size_t>(r);
+                const size_t gk = k0 + static_cast<size_t>(col);
+                s_in[buf * TILE_B * TILE_K + dst] =
+                    (gb < batch_size && gk < in_features)
+                        ? to_wmma_bits(in[gb * in_features + gk])
+                        : 0;
+            }
+            for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+                const int r = i / TILE_K;
+                const int col = i % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 512 + (r >> 3) * 64;
+                const size_t go = o0 + static_cast<size_t>(r);
+                const size_t gk = k0 + static_cast<size_t>(col);
+                s_w[buf * TILE_O * TILE_K + dst] =
+                    (go < out_features && gk < in_features)
+                        ? to_wmma_bits(weight[go * in_features + gk])
+                        : 0;
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    load_tile(0, 0);
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1)
+                wgmma_wait();
+            load_tile(nxt, kt + 1);
+        }
+        if (has_next)
+            asm volatile("cp.async.wait_group 1;\n");
+        else
+            asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
+        wgmma_fence();
+        uint64_t da = wgmma_desc(
+            reinterpret_cast<const W *>(s_in + cur * TILE_B * TILE_K), TILE_B);
+        uint64_t db = wgmma_desc(
+            reinterpret_cast<const W *>(s_w + cur * TILE_O * TILE_K), TILE_O);
+#pragma unroll
+        for (int kk = 0; kk < TILE_K / 16; ++kk) {
+            wgmma_mma64<IS_BF16>(acc, da, db);
+            da += TILE_B * 2;
+            db += TILE_O * 2;
+        }
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][0];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb0 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][1];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb0 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][4];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb0 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][5];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb0 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+        if (gb1 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][2];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb1 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][3];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb1 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][6];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb1 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][7];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb1 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+    }
+}
+
+// 双 warpgroup 变体:一个 block 覆盖 128 个 batch 行 × 128 个输出列,
+// 两个 warpgroup 各算一个 64x128 M-tile,共享同一个 B tile,减少一半 weight 流量。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads * 2, 1) linear_wgmma2_kernel(
+    T *out, const T *in, const T *weight, const T *bias,
+    size_t batch_size, size_t in_features, size_t out_features) {
+    constexpr int TILE_B = kWG_TileB * 2; // 128
+    constexpr int TILE_O = kWG_TileO;     // 128
+    constexpr int TILE_K = kWG_TileK;     // 128
+    constexpr int BLOCK = kWG_Threads * 2;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *sA = smem;                                  // [2 buf][2 tile][64*K]
+    uint16_t *sB = smem + 2 * 2 * kWG_TileB * TILE_K;     // [2 buf][128*K]
+
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;
+    const int ltid = tid & 127;
+    const int lane = ltid & 31;
+    const int warp = ltid >> 5;
+
+    const size_t o_tiles = (out_features + TILE_O - 1) / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+    const bool b_full = b0 + TILE_B <= batch_size;
+    const bool o_full = o0 + TILE_O <= out_features;
+
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = (in_features + TILE_K - 1) / TILE_K;
+
+    auto load_tile = [&](int buf, size_t kt) {
+        const size_t k0 = kt * TILE_K;
+        const bool interior = b_full && o_full && k0 + TILE_K <= in_features;
+        if (interior) {
+            const uint16_t *gi =
+                reinterpret_cast<const uint16_t *>(in) + b0 * in_features + k0;
+            const uint16_t *gw =
+                reinterpret_cast<const uint16_t *>(weight) + o0 * in_features + k0;
+#pragma unroll
+            for (int c = tid; c < 2 * kWG_TileB * (TILE_K / 8); c += BLOCK) {
+                const int tile = c / (kWG_TileB * (TILE_K / 8));
+                const int rem = c % (kWG_TileB * (TILE_K / 8));
+                const int r = rem / (TILE_K / 8);
+                const int ch = rem % (TILE_K / 8);
+                const int dst = (r & 7) * 8 + ch * 512 + (r >> 3) * 64;
+                cp_async16(&sA[(buf * 2 + tile) * kWG_TileB * TILE_K + dst],
+                           gi + (static_cast<size_t>(tile) * kWG_TileB + r) * in_features + ch * 8);
+            }
+#pragma unroll
+            for (int c = tid; c < TILE_O * (TILE_K / 8); c += BLOCK) {
+                const int r = c / (TILE_K / 8);
+                const int ch = c % (TILE_K / 8);
+                const int dst = (r & 7) * 8 + ch * 1024 + (r >> 3) * 64;
+                cp_async16(&sB[buf * TILE_O * TILE_K + dst],
+                           gw + r * in_features + ch * 8);
+            }
+        } else {
+            for (int i = tid; i < 2 * kWG_TileB * TILE_K; i += BLOCK) {
+                const int tile = i / (kWG_TileB * TILE_K);
+                const int rem = i % (kWG_TileB * TILE_K);
+                const int r = rem / TILE_K;
+                const int col = rem % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 512 + (r >> 3) * 64;
+                const size_t gb = b0 + static_cast<size_t>(tile) * kWG_TileB + r;
+                const size_t gk = k0 + static_cast<size_t>(col);
+                sA[(buf * 2 + tile) * kWG_TileB * TILE_K + dst] =
+                    (gb < batch_size && gk < in_features)
+                        ? to_wmma_bits(in[gb * in_features + gk])
+                        : 0;
+            }
+            for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+                const int r = i / TILE_K;
+                const int col = i % TILE_K;
+                const int dst = (r & 7) * 8 + (col & 7) + (col >> 3) * 1024 + (r >> 3) * 64;
+                const size_t go = o0 + static_cast<size_t>(r);
+                const size_t gk = k0 + static_cast<size_t>(col);
+                sB[buf * TILE_O * TILE_K + dst] =
+                    (go < out_features && gk < in_features)
+                        ? to_wmma_bits(weight[go * in_features + gk])
+                        : 0;
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    load_tile(0, 0);
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1) {
+                wgmma_wait(); // 本 warpgroup 的上一轮 WGMMA 完成
+                __syncthreads(); // 两个 warpgroup 都完成后再覆写 B
+            }
+            load_tile(nxt, kt + 1);
+        }
+        if (has_next)
+            asm volatile("cp.async.wait_group 1;\n");
+        else
+            asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
+        wgmma_fence();
+        uint64_t da = wgmma_desc(
+            reinterpret_cast<const W *>(sA + (cur * 2 + wg) * kWG_TileB * TILE_K),
+            kWG_TileB);
+        uint64_t db = wgmma_desc(
+            reinterpret_cast<const W *>(sB + cur * TILE_O * TILE_K), TILE_O);
+#pragma unroll
+        for (int kk = 0; kk < TILE_K / 16; ++kk) {
+            wgmma_mma128<IS_BF16>(acc, da, db);
+            da += kWG_TileB * 2;
+            db += TILE_O * 2;
+        }
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+    const size_t wg_b0 = b0 + static_cast<size_t>(wg) * kWG_TileB;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = wg_b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][0];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb0 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][1];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb0 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][4];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb0 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][5];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb0 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+        if (gb1 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][2];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb1 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][3];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb1 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][6];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb1 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][7];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb1 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+    }
+}
+
+// TMA 版本:host 侧预编码 CUtensorMap,TMA 直接以 128B swizzle 布局写入 smem,
+// 免去逐 16B 的 LDGSTS 与手工交错地址计算。仅用于尺寸可整除的 tile。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads, 2) linear_wgmma_tma_kernel(
+    T *out, const CUtensorMap *map_a, const CUtensorMap *map_b,
+    const T *bias, size_t batch_size, size_t in_features,
+    size_t out_features) {
+    using barrier = cuda::barrier<cuda::thread_scope_block>;
+    namespace cde = cuda::device::experimental;
+
+    constexpr int TILE_B = kWG_TileB;
+    constexpr int TILE_O = kWG_TileO;
+    constexpr int TILE_K = 64;
+    constexpr int NBUF = 2;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *sA = smem;                              // [2][64*64]
+    uint16_t *sB = smem + NBUF * TILE_B * TILE_K;     // [2][128*64]
+
+    __shared__ barrier bar[NBUF];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t o_tiles = out_features / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+
+    if (tid == 0) {
+        for (int i = 0; i < NBUF; ++i)
+            init(&bar[i], blockDim.x + 1);
+        cde::fence_proxy_async_shared_cta();
+    }
+    __syncthreads();
+
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = in_features / 64;
+
+    auto issue_load = [&](int buf, size_t kt) {
+        if (tid == 0) {
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sA + buf * TILE_B * TILE_K, map_a, kt * 64, b0, bar[buf]);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sB + buf * TILE_O * TILE_K, map_b, kt * 64, o0, bar[buf]);
+            (void)cuda::device::barrier_arrive_tx(
+                bar[buf], 1, (TILE_B + TILE_O) * 64 * sizeof(uint16_t));
+        }
+    };
+    auto wait_load = [&](int buf) {
+        barrier::arrival_token tok = bar[buf].arrive();
+        bar[buf].wait(std::move(tok));
+    };
+
+    issue_load(0, 0);
+    wait_load(0);
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1)
+                wgmma_wait();
+            issue_load(nxt, kt + 1);
+        }
+        if (kt > 0) {
+            wait_load(cur);
+        }
+
+        wgmma_fence();
+        uint64_t da = wgmma_swizzle_desc(sA + cur * TILE_B * TILE_K);
+        uint64_t db = wgmma_swizzle_desc(sB + cur * TILE_O * TILE_K);
+        constexpr int kOffA[4] = {0, 2, 4, 6};
+        constexpr int kOffB[4] = {0, 2, 4, 6};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+            wgmma_mma128<IS_BF16>(acc, da + kOffA[kk], db + kOffB[kk]);
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][0];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb0 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][1];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb0 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][4];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb0 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][5];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb0 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+        if (gb1 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][2];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb1 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][3];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb1 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][6];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb1 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][7];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb1 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+    }
+}
+
+// TMA + 64x64 tile:更小 N 换更高 block 占用(4+ blocks/SM)。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads, 5) linear_wgmma_tma64_kernel(
+    T *out, const CUtensorMap *map_a, const CUtensorMap *map_b,
+    const T *bias, size_t batch_size, size_t in_features,
+    size_t out_features) {
+    using barrier = cuda::barrier<cuda::thread_scope_block>;
+    namespace cde = cuda::device::experimental;
+
+    constexpr int TILE_B = kWG_TileB;
+    constexpr int TILE_O = 64;
+    constexpr int TILE_K = 64;
+    constexpr int NBUF = 2;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *sA = smem;
+    uint16_t *sB = smem + NBUF * TILE_B * TILE_K;
+
+    __shared__ barrier bar[NBUF];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t o_tiles = out_features / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+
+    if (tid == 0) {
+        for (int i = 0; i < NBUF; ++i)
+            init(&bar[i], blockDim.x + 1);
+        cde::fence_proxy_async_shared_cta();
+    }
+    __syncthreads();
+
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = in_features / 64;
+
+    auto issue_load = [&](int buf, size_t kt) {
+        if (tid == 0) {
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sA + buf * TILE_B * TILE_K, map_a, kt * 64, b0, bar[buf]);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sB + buf * TILE_O * TILE_K, map_b, kt * 64, o0, bar[buf]);
+            (void)cuda::device::barrier_arrive_tx(
+                bar[buf], 1, (TILE_B + TILE_O) * 64 * sizeof(uint16_t));
+        }
+    };
+    auto wait_load = [&](int buf) {
+        barrier::arrival_token tok = bar[buf].arrive();
+        bar[buf].wait(std::move(tok));
+    };
+
+    issue_load(0, 0);
+    wait_load(0);
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1)
+                wgmma_wait();
+            issue_load(nxt, kt + 1);
+        }
+        if (kt > 0) {
+            wait_load(cur);
+        }
+
+        wgmma_fence();
+        uint64_t da = wgmma_swizzle_desc(sA + cur * TILE_B * TILE_K);
+        uint64_t db = wgmma_swizzle_desc(sB + cur * TILE_O * TILE_K);
+        constexpr int kOff[4] = {0, 2, 4, 6};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+            wgmma_mma64<IS_BF16>(acc, da + kOff[kk], db + kOff[kk]);
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 + 1 < out_features)
+                store_f16_pair(out, gb0 * out_features + go0, acc[w][0],
+                               acc[w][1], bias, go0);
+            if (go1 + 1 < out_features)
+                store_f16_pair(out, gb0 * out_features + go1, acc[w][4],
+                               acc[w][5], bias, go1);
+        }
+        if (gb1 < batch_size) {
+            if (go0 + 1 < out_features)
+                store_f16_pair(out, gb1 * out_features + go0, acc[w][2],
+                               acc[w][3], bias, go0);
+            if (go1 + 1 < out_features)
+                store_f16_pair(out, gb1 * out_features + go1, acc[w][6],
+                               acc[w][7], bias, go1);
+        }
+    }
+}
+
+// TMA + 32x64 tile:最高 block 占用(8+ blocks/SM),适合小 batch/输出。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads, 8) linear_wgmma_tma32_kernel(
+    T *out, const CUtensorMap *map_a, const CUtensorMap *map_b,
+    const T *bias, size_t batch_size, size_t in_features,
+    size_t out_features) {
+    using barrier = cuda::barrier<cuda::thread_scope_block>;
+    namespace cde = cuda::device::experimental;
+
+    constexpr int TILE_B = kWG_TileB;
+    constexpr int TILE_O = 32;
+    constexpr int TILE_K = 64;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *sA = smem;
+    uint16_t *sB = smem + 2 * TILE_B * TILE_K;
+
+    __shared__ barrier bar[2];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t o_tiles = out_features / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+
+    if (tid == 0) {
+        init(&bar[0], blockDim.x + 1);
+        init(&bar[1], blockDim.x + 1);
+        cde::fence_proxy_async_shared_cta();
+    }
+    __syncthreads();
+
+    float acc[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = in_features / 64;
+
+    auto issue_load = [&](int buf, size_t kt) {
+        if (tid == 0) {
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sA + buf * TILE_B * TILE_K, map_a, kt * 64, b0, bar[buf]);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sB + buf * TILE_O * TILE_K, map_b, kt * 64, o0, bar[buf]);
+            (void)cuda::device::barrier_arrive_tx(
+                bar[buf], 1, (TILE_B + TILE_O) * 64 * sizeof(uint16_t));
+        }
+    };
+    auto wait_load = [&](int buf) {
+        barrier::arrival_token tok = bar[buf].arrive();
+        bar[buf].wait(std::move(tok));
+    };
+
+    issue_load(0, 0);
+    wait_load(0);
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1)
+                wgmma_wait();
+            issue_load(nxt, kt + 1);
+        }
+        if (kt > 0)
+            wait_load(cur);
+
+        wgmma_fence();
+        uint64_t da = wgmma_swizzle_desc(sA + cur * TILE_B * TILE_K);
+        uint64_t db = wgmma_swizzle_desc(sB + cur * TILE_O * TILE_K);
+        constexpr int kOff[4] = {0, 2, 4, 6};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+            wgmma_mma32<IS_BF16>(acc, da + kOff[kk], db + kOff[kk]);
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][0];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb0 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][1];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb0 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][4];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb0 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][5];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb0 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+        if (gb1 < batch_size) {
+            if (go0 < out_features) {
+                float v = acc[w][2];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0]);
+                out[gb1 * out_features + go0] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go0 + 1 < out_features) {
+                float v = acc[w][3];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go0 + 1]);
+                out[gb1 * out_features + go0 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 < out_features) {
+                float v = acc[w][6];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1]);
+                out[gb1 * out_features + go1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+            if (go1 + 1 < out_features) {
+                float v = acc[w][7];
+                if (bias) v += llaisys::ops::nvidia::to_float(bias[go1 + 1]);
+                out[gb1 * out_features + go1 + 1] = llaisys::ops::nvidia::from_float<T>(v);
+            }
+        }
+    }
+}
+
+// TMA + 双 M-tile 32 列:一个 256 线程 block 覆盖 128 batch 行 × 32 输出列,
+// 两个 warpgroup 共享 B tile,把活跃 warp 数推到 ~40/SM。
+template <typename T, typename W, bool IS_BF16>
+__global__ void __launch_bounds__(kWG_Threads * 2, 5) linear_wgmma_tma32_2m_kernel(
+    T *out, const CUtensorMap *map_a, const CUtensorMap *map_b,
+    const T *bias, size_t batch_size, size_t in_features,
+    size_t out_features) {
+    using barrier = cuda::barrier<cuda::thread_scope_block>;
+    namespace cde = cuda::device::experimental;
+
+    constexpr int TILE_B = kWG_TileB * 2; // 128
+    constexpr int TILE_O = 32;
+    constexpr int TILE_K = 64;
+
+    extern __shared__ __align__(128) uint16_t smem[];
+    uint16_t *sA = smem;                              // [2 buf][2 tile][64*64]
+    uint16_t *sB = smem + 2 * TILE_B * TILE_K;        // [2 buf][32*64]
+
+    __shared__ barrier bar[2];
+
+    const int tid = threadIdx.x;
+    const int wg = tid >> 7;
+    const int ltid = tid & 127;
+    const int lane = ltid & 31;
+    const int warp = ltid >> 5;
+
+    const size_t o_tiles = out_features / TILE_O;
+    const size_t bt = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t b0 = bt * TILE_B;
+    const size_t o0 = ot * TILE_O;
+
+    if (tid == 0) {
+        init(&bar[0], blockDim.x + 1);
+        init(&bar[1], blockDim.x + 1);
+        cde::fence_proxy_async_shared_cta();
+    }
+    __syncthreads();
+
+    float acc[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc[i][j] = 0.0f;
+
+    const size_t k_tiles = in_features / 64;
+
+    auto issue_load = [&](int buf, size_t kt) {
+        if (tid == 0) {
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sA + buf * TILE_B * TILE_K, map_a, kt * 64, b0, bar[buf]);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sA + buf * TILE_B * TILE_K + kWG_TileB * TILE_K, map_a,
+                kt * 64, b0 + kWG_TileB, bar[buf]);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(
+                sB + buf * TILE_O * TILE_K, map_b, kt * 64, o0, bar[buf]);
+            (void)cuda::device::barrier_arrive_tx(
+                bar[buf], 1,
+                (2 * kWG_TileB + TILE_O) * 64 * sizeof(uint16_t));
+        }
+    };
+    auto wait_load = [&](int buf) {
+        barrier::arrival_token tok = bar[buf].arrive();
+        bar[buf].wait(std::move(tok));
+    };
+
+    issue_load(0, 0);
+    wait_load(0);
+    __syncthreads();
+
+    for (size_t kt = 0; kt < k_tiles; ++kt) {
+        const int cur = static_cast<int>(kt & 1);
+        const int nxt = cur ^ 1;
+        const bool has_next = kt + 1 < k_tiles;
+        if (has_next) {
+            if (kt >= 1) {
+                wgmma_wait();
+                __syncthreads(); // 两个 warpgroup 都完成后才能覆写共享 B
+            }
+            issue_load(nxt, kt + 1);
+        }
+        if (kt > 0)
+            wait_load(cur);
+
+        wgmma_fence();
+        uint64_t da = wgmma_swizzle_desc(
+            sA + cur * TILE_B * TILE_K + wg * kWG_TileB * TILE_K);
+        uint64_t db = wgmma_swizzle_desc(sB + cur * TILE_O * TILE_K);
+        constexpr int kOff[4] = {0, 2, 4, 6};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+            wgmma_mma32<IS_BF16>(acc, da + kOff[kk], db + kOff[kk]);
+        wgmma_commit();
+    }
+    wgmma_wait();
+
+    const int row = warp * 16 + lane / 4;
+    const size_t wg_b0 = b0 + static_cast<size_t>(wg) * kWG_TileB;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const int col0 = 16 * w + 2 * (lane % 4);
+        const size_t gb0 = wg_b0 + static_cast<size_t>(row);
+        const size_t gb1 = gb0 + 8;
+        const size_t go0 = o0 + static_cast<size_t>(col0);
+        const size_t go1 = go0 + 8;
+        if (gb0 < batch_size) {
+            if (go0 + 1 < out_features)
+                store_f16_pair(out, gb0 * out_features + go0, acc[w][0],
+                               acc[w][1], bias, go0);
+            if (go1 + 1 < out_features)
+                store_f16_pair(out, gb0 * out_features + go1, acc[w][4],
+                               acc[w][5], bias, go1);
+        }
+        if (gb1 < batch_size) {
+            if (go0 + 1 < out_features)
+                store_f16_pair(out, gb1 * out_features + go0, acc[w][2],
+                               acc[w][3], bias, go0);
+            if (go1 + 1 < out_features)
+                store_f16_pair(out, gb1 * out_features + go1, acc[w][6],
+                               acc[w][7], bias, go1);
         }
     }
 }
 
 namespace llaisys::ops::nvidia {
+
+struct TmaLinearMaps {
+    const void *in = nullptr;
+    const void *weight = nullptr;
+    size_t batch_size = 0;
+    size_t in_features = 0;
+    size_t out_features = 0;
+    int tile_o = 0;
+    llaisysDataType_t type = LLAISYS_DTYPE_F32;
+    CUtensorMap *d_a = nullptr;
+    CUtensorMap *d_b = nullptr;
+};
+
+bool encode_linear_maps(TmaLinearMaps &c, const void *in, const void *weight,
+                        size_t batch_size, size_t in_features,
+                        size_t out_features, int tile_o,
+                        llaisysDataType_t type) {
+    if (c.d_a && c.in == in && c.weight == weight &&
+        c.batch_size == batch_size && c.in_features == in_features &&
+        c.out_features == out_features && c.tile_o == tile_o &&
+        c.type == type)
+        return true;
+    if (c.d_a) {
+        cudaFree(c.d_a);
+        cudaFree(c.d_b);
+        c.d_a = nullptr;
+        c.d_b = nullptr;
+    }
+    if (cudaMalloc(&c.d_a, sizeof(CUtensorMap)) != cudaSuccess ||
+        cudaMalloc(&c.d_b, sizeof(CUtensorMap)) != cudaSuccess) {
+        c.d_a = nullptr;
+        c.d_b = nullptr;
+        return false;
+    }
+    const CUtensorMapDataType dt =
+        type == LLAISYS_DTYPE_F16 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16
+                                  : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+    CUtensorMap ha{}, hb{};
+    const uint64_t gshape_a[5] = {in_features, batch_size, 1, 1, 1};
+    const uint64_t gstride_a[5] = {in_features * 2, 0, 0, 0, 0};
+    const uint32_t bshape_a[5] = {64, kWG_TileB, 1, 1, 1};
+    const uint32_t bstride_a[5] = {1, 1, 1, 1, 1};
+    const uint64_t gshape_b[5] = {in_features, out_features, 1, 1, 1};
+    const uint64_t gstride_b[5] = {in_features * 2, 0, 0, 0, 0};
+    const uint32_t bshape_b[5] = {64, static_cast<uint32_t>(tile_o), 1, 1, 1};
+    const uint32_t bstride_b[5] = {1, 1, 1, 1, 1};
+    CUresult r = cuTensorMapEncodeTiled(
+        &ha, dt, 2, const_cast<void *>(in), gshape_a, gstride_a, bshape_a,
+        bstride_a, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r == CUDA_SUCCESS)
+        r = cuTensorMapEncodeTiled(
+            &hb, dt, 2, const_cast<void *>(weight), gshape_b, gstride_b,
+            bshape_b, bstride_b, CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS ||
+        cudaMemcpy(c.d_a, &ha, sizeof(CUtensorMap), cudaMemcpyHostToDevice) !=
+            cudaSuccess ||
+        cudaMemcpy(c.d_b, &hb, sizeof(CUtensorMap), cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
+        cudaFree(c.d_a);
+        cudaFree(c.d_b);
+        c.d_a = nullptr;
+        c.d_b = nullptr;
+        return false;
+    }
+    c.in = in;
+    c.weight = weight;
+    c.batch_size = batch_size;
+    c.in_features = in_features;
+    c.out_features = out_features;
+    c.tile_o = tile_o;
+    c.type = type;
+    return true;
+}
+
+template <typename T, typename W, bool IS_BF16>
+bool launch_wgmma_tma_linear(T *out, const T *in, const T *weight,
+                             const T *bias, size_t batch_size,
+                             size_t in_features, size_t out_features) {
+    static TmaLinearMaps maps;
+    if (!encode_linear_maps(maps, in, weight, batch_size, in_features,
+                            out_features, kWG_TileO,
+                            IS_BF16 ? LLAISYS_DTYPE_BF16
+                                    : LLAISYS_DTYPE_F16))
+        return false;
+    constexpr size_t kSmem =
+        2 * (kWG_TileB + kWG_TileO) * 64 * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma_tma_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = (batch_size / kWG_TileB) * (out_features / kWG_TileO);
+    linear_wgmma_tma_kernel<T, W, IS_BF16>
+        <<<grid, kWG_Threads, kSmem>>>(out, maps.d_a, maps.d_b, bias,
+                                       batch_size, in_features, out_features);
+    return true;
+}
+
+template <typename T, typename W, bool IS_BF16>
+bool launch_wgmma_tma64_linear(T *out, const T *in, const T *weight,
+                               const T *bias, size_t batch_size,
+                               size_t in_features, size_t out_features) {
+    static TmaLinearMaps maps;
+    if (!encode_linear_maps(maps, in, weight, batch_size, in_features,
+                            out_features, 64,
+                            IS_BF16 ? LLAISYS_DTYPE_BF16
+                                    : LLAISYS_DTYPE_F16))
+        return false;
+    constexpr size_t kSmem =
+        2 * (kWG_TileB + 64) * 64 * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma_tma64_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = (batch_size / kWG_TileB) * (out_features / 64);
+    linear_wgmma_tma64_kernel<T, W, IS_BF16>
+        <<<grid, kWG_Threads, kSmem>>>(out, maps.d_a, maps.d_b, bias,
+                                       batch_size, in_features, out_features);
+    return true;
+}
+
+template <typename T, typename W, bool IS_BF16>
+bool launch_wgmma_tma32_linear(T *out, const T *in, const T *weight,
+                               const T *bias, size_t batch_size,
+                               size_t in_features, size_t out_features) {
+    static TmaLinearMaps maps;
+    if (!encode_linear_maps(maps, in, weight, batch_size, in_features,
+                            out_features, 32,
+                            IS_BF16 ? LLAISYS_DTYPE_BF16
+                                    : LLAISYS_DTYPE_F16))
+        return false;
+    constexpr size_t kSmem =
+        2 * (kWG_TileB + 32) * 64 * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma_tma32_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = (batch_size / kWG_TileB) * (out_features / 32);
+    linear_wgmma_tma32_kernel<T, W, IS_BF16>
+        <<<grid, kWG_Threads, kSmem>>>(out, maps.d_a, maps.d_b, bias,
+                                       batch_size, in_features, out_features);
+    return true;
+}
+
+template <typename T, typename W, bool IS_BF16>
+bool launch_wgmma_tma32_2m_linear(T *out, const T *in, const T *weight,
+                                  const T *bias, size_t batch_size,
+                                  size_t in_features, size_t out_features) {
+    static TmaLinearMaps maps;
+    if (!encode_linear_maps(maps, in, weight, batch_size, in_features,
+                            out_features, 32,
+                            IS_BF16 ? LLAISYS_DTYPE_BF16
+                                    : LLAISYS_DTYPE_F16))
+        return false;
+    constexpr size_t kSmem =
+        2 * (2 * kWG_TileB + 32) * 64 * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma_tma32_2m_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = (batch_size / (2 * kWG_TileB)) * (out_features / 32);
+    linear_wgmma_tma32_2m_kernel<T, W, IS_BF16>
+        <<<grid, kWG_Threads * 2, kSmem>>>(out, maps.d_a, maps.d_b, bias,
+                                           batch_size, in_features,
+                                           out_features);
+    return true;
+}
+
+template <typename T, typename W, bool IS_BF16>
+void launch_wgmma_linear(T *out, const T *in, const T *weight, const T *bias,
+                         size_t batch_size, size_t in_features,
+                         size_t out_features) {
+    constexpr size_t kSmem =
+        2 * (kWG_TileB + kWG_TileO) * kWG_TileK * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = ((batch_size + kWG_TileB - 1) / kWG_TileB) *
+                        ((out_features + kWG_TileO - 1) / kWG_TileO);
+    linear_wgmma_kernel<T, W, IS_BF16><<<grid, kWG_Threads, kSmem>>>(
+        out, in, weight, bias, batch_size, in_features, out_features);
+}
+
+template <typename T, typename W, bool IS_BF16>
+void launch_wgmma64_linear(T *out, const T *in, const T *weight, const T *bias,
+                           size_t batch_size, size_t in_features,
+                           size_t out_features) {
+    constexpr size_t kSmem =
+        2 * (kWG_TileB + 64) * kWG_TileK * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma64_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = ((batch_size + kWG_TileB - 1) / kWG_TileB) *
+                        ((out_features + 63) / 64);
+    linear_wgmma64_kernel<T, W, IS_BF16><<<grid, kWG_Threads, kSmem>>>(
+        out, in, weight, bias, batch_size, in_features, out_features);
+}
+
+template <typename T, typename W, bool IS_BF16>
+void launch_wgmma2_linear(T *out, const T *in, const T *weight, const T *bias,
+                          size_t batch_size, size_t in_features,
+                          size_t out_features) {
+    constexpr size_t kSmem =
+        2 * (2 * kWG_TileB + kWG_TileO) * kWG_TileK * sizeof(uint16_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(
+            linear_wgmma2_kernel<T, W, IS_BF16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        configured = true;
+    }
+    const size_t grid = ((batch_size + 2 * kWG_TileB - 1) / (2 * kWG_TileB)) *
+                        ((out_features + kWG_TileO - 1) / kWG_TileO);
+    linear_wgmma2_kernel<T, W, IS_BF16><<<grid, kWG_Threads * 2, kSmem>>>(
+        out, in, weight, bias, batch_size, in_features, out_features);
+}
 
 void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             const std::byte *bias, llaisysDataType_t type, size_t batch_size,
@@ -327,28 +1641,56 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
                                        batch_size, in_features, out_features);
         return;
     case LLAISYS_DTYPE_BF16:
-        {
-            const size_t tc_grid = ((batch_size + kTC_TileB - 1) / kTC_TileB) *
-                                   ((out_features + kTC_TileO - 1) / kTC_TileO);
-            linear_mma_kernel<llaisys::bf16_t, __nv_bfloat16><<<tc_grid, kTC_WarpsM * kTC_WarpsN * 32>>>(
+        if (batch_size % (2 * kWG_TileB) == 0 && out_features % 32 == 0 &&
+            in_features % 64 == 0 &&
+            launch_wgmma_tma32_2m_linear<llaisys::bf16_t, __nv_bfloat16, true>(
                 reinterpret_cast<llaisys::bf16_t *>(out),
                 reinterpret_cast<const llaisys::bf16_t *>(in),
                 reinterpret_cast<const llaisys::bf16_t *>(weight),
-                reinterpret_cast<const llaisys::bf16_t *>(bias),
-                batch_size, in_features, out_features);
-        }
+                reinterpret_cast<const llaisys::bf16_t *>(bias), batch_size,
+                in_features, out_features))
+            return;
+        if (batch_size % kWG_TileB == 0 && out_features % 64 == 0 &&
+            in_features % 64 == 0 &&
+            launch_wgmma_tma64_linear<llaisys::bf16_t, __nv_bfloat16, true>(
+                reinterpret_cast<llaisys::bf16_t *>(out),
+                reinterpret_cast<const llaisys::bf16_t *>(in),
+                reinterpret_cast<const llaisys::bf16_t *>(weight),
+                reinterpret_cast<const llaisys::bf16_t *>(bias), batch_size,
+                in_features, out_features))
+            return;
+        launch_wgmma_linear<llaisys::bf16_t, __nv_bfloat16, true>(
+            reinterpret_cast<llaisys::bf16_t *>(out),
+            reinterpret_cast<const llaisys::bf16_t *>(in),
+            reinterpret_cast<const llaisys::bf16_t *>(weight),
+            reinterpret_cast<const llaisys::bf16_t *>(bias), batch_size,
+            in_features, out_features);
         return;
     case LLAISYS_DTYPE_F16:
-        {
-            const size_t tc_grid = ((batch_size + kTC_TileB - 1) / kTC_TileB) *
-                                   ((out_features + kTC_TileO - 1) / kTC_TileO);
-            linear_mma_kernel<llaisys::fp16_t, __half><<<tc_grid, kTC_WarpsM * kTC_WarpsN * 32>>>(
+        if (batch_size % (2 * kWG_TileB) == 0 && out_features % 32 == 0 &&
+            in_features % 64 == 0 &&
+            launch_wgmma_tma32_2m_linear<llaisys::fp16_t, __half, false>(
                 reinterpret_cast<llaisys::fp16_t *>(out),
                 reinterpret_cast<const llaisys::fp16_t *>(in),
                 reinterpret_cast<const llaisys::fp16_t *>(weight),
-                reinterpret_cast<const llaisys::fp16_t *>(bias),
-                batch_size, in_features, out_features);
-        }
+                reinterpret_cast<const llaisys::fp16_t *>(bias), batch_size,
+                in_features, out_features))
+            return;
+        if (batch_size % kWG_TileB == 0 && out_features % 64 == 0 &&
+            in_features % 64 == 0 &&
+            launch_wgmma_tma64_linear<llaisys::fp16_t, __half, false>(
+                reinterpret_cast<llaisys::fp16_t *>(out),
+                reinterpret_cast<const llaisys::fp16_t *>(in),
+                reinterpret_cast<const llaisys::fp16_t *>(weight),
+                reinterpret_cast<const llaisys::fp16_t *>(bias), batch_size,
+                in_features, out_features))
+            return;
+        launch_wgmma_linear<llaisys::fp16_t, __half, false>(
+            reinterpret_cast<llaisys::fp16_t *>(out),
+            reinterpret_cast<const llaisys::fp16_t *>(in),
+            reinterpret_cast<const llaisys::fp16_t *>(weight),
+            reinterpret_cast<const llaisys::fp16_t *>(bias), batch_size,
+            in_features, out_features);
         return;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(type);

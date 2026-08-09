@@ -122,7 +122,7 @@ target("llaisys")
     if has_config("nv-gpu") then
         add_rules("cuda")  -- 触发 devlink（llaisys 是 shared，会执行 device-link）
         add_linkdirs("/usr/local/cuda/lib64")
-        add_links("cudart")
+        add_links("cudart", "cuda")
     end
 
     if has_config("mx-gpu") then

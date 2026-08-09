@@ -16,7 +16,7 @@ target("llaisys-device-nvidia")
     add_includedirs(cuda_dir .. "/include")
     add_linkdirs(cuda_dir .. "/lib64")
     add_links("cudart")
-    add_cuflags("-std=c++17", "-arch=sm_90", "-Xcompiler=-fPIC")
+    add_cuflags("-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC")
 
     add_files("../src/device/nvidia/*.cu")
 
@@ -38,7 +38,7 @@ target("llaisys-ops-cuda")
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
     add_includedirs(cuda_dir .. "/include")
-    add_cuflags("-std=c++17", "-arch=sm_90", "-Xcompiler=-fPIC")
+    add_cuflags("-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC")
     add_files("../src/ops/*/nvidia/*.cu")
     on_install(function (target) end)
 target_end()
