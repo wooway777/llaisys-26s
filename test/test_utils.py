@@ -1,5 +1,5 @@
-import llaisys
 import torch
+import llaisys
 
 
 def random_tensor(
@@ -8,7 +8,7 @@ def random_tensor(
     torch_tensor = torch.rand(
         shape,
         dtype=torch_dtype(dtype_name),
-        device=torch_device(device_name, device_id),
+        device=torch.device("cpu"),
     )
     if scale is not None:
         torch_tensor *= scale
@@ -28,7 +28,7 @@ def random_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        llaisys.MemcpyKind.H2D,
     )
 
     return torch_tensor, llaisys_tensor
@@ -40,7 +40,7 @@ def random_int_tensor(shape, device_name, dtype_name="i64", device_id=0, low=0, 
         high,
         shape,
         dtype=torch_dtype(dtype_name),
-        device=torch_device(device_name, device_id),
+        device=torch.device("cpu"),
     )
 
     llaisys_tensor = llaisys.Tensor(
@@ -56,7 +56,7 @@ def random_int_tensor(shape, device_name, dtype_name="i64", device_id=0, low=0, 
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        llaisys.MemcpyKind.H2D,
     )
 
     return torch_tensor, llaisys_tensor
@@ -68,7 +68,7 @@ def zero_tensor(
     torch_tensor = torch.zeros(
         shape,
         dtype=torch_dtype(dtype_name),
-        device=torch_device(device_name, device_id),
+        device=torch.device("cpu"),
     )
 
     llaisys_tensor = llaisys.Tensor(
@@ -84,7 +84,7 @@ def zero_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        llaisys.MemcpyKind.H2D,
     )
 
     return torch_tensor, llaisys_tensor
@@ -93,7 +93,7 @@ def zero_tensor(
 def arrange_tensor(
     start, end, device_name, device_id=0
 ) -> tuple[torch.Tensor, llaisys.Tensor]:
-    torch_tensor = torch.arange(start, end, device=torch_device(device_name, device_id))
+    torch_tensor = torch.arange(start, end, device=torch.device("cpu"))
     llaisys_tensor = llaisys.Tensor(
         (end - start,),
         dtype=llaisys_dtype("i64"),
@@ -107,7 +107,7 @@ def arrange_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        llaisys.MemcpyKind.H2D,
     )
 
     return torch_tensor, llaisys_tensor
@@ -135,9 +135,7 @@ def check_equal(
     tmp = torch.zeros(
         (right + 1,),
         dtype=torch_answer.dtype,
-        device=torch_device(
-            device_name(llaisys_result.device_type()), llaisys_result.device_id()
-        ),
+        device=torch.device("cpu"),
     )
     result = torch.as_strided(tmp, shape, strides)
     api = llaisys.RuntimeAPI(llaisys_result.device_type())
@@ -145,7 +143,7 @@ def check_equal(
         result.data_ptr(),
         llaisys_result.data_ptr(),
         (right + 1) * tmp.element_size(),
-        llaisys.MemcpyKind.D2D,
+        llaisys.MemcpyKind.D2H,
     )
 
     if strict:
