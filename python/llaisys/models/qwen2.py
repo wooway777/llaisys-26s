@@ -3,13 +3,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-import numpy as np
 import safetensors
-
-try:
-    import ml_dtypes  # noqa: F401  (registers bfloat16 with numpy)
-except Exception:
-    pass
 
 from ..libllaisys import (
     LIB_LLAISYS,
@@ -85,7 +79,7 @@ class Qwen2:
         if not shards:
             raise FileNotFoundError(f"No .safetensors files in {model_path}")
         self._shards = [
-            safetensors.safe_open(str(p), framework="numpy", device="cpu")
+            safetensors.safe_open(str(p), framework="pt", device="cpu")
             for p in shards
         ]
         self._name_to_shard = {}
@@ -103,15 +97,14 @@ class Qwen2:
         def load_weight(name, t):
             if name not in self._name_to_shard:
                 raise KeyError(f"weight {name} not found in safetensors")
-            arr = self._name_to_shard[name].get_tensor(name)
-            arr = np.ascontiguousarray(arr)
+            weight = self._name_to_shard[name].get_tensor(name).contiguous()
             expected = tuple(t.shape())
-            if tuple(arr.shape) != expected:
+            if tuple(weight.shape) != expected:
                 raise ValueError(
                     f"shape mismatch for {name}: "
-                    f"safetensors {tuple(arr.shape)} vs expected {expected}"
+                    f"safetensors {tuple(weight.shape)} vs expected {expected}"
                 )
-            t.load(ctypes.c_void_p(arr.ctypes.data))
+            t.load(ctypes.c_void_p(weight.data_ptr()))
 
         def make_layer_array():
             arr = (llaisysTensor_t * nlayer)()
