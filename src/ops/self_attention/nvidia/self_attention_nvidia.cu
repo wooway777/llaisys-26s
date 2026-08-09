@@ -26,6 +26,7 @@ __global__ void self_attention_kernel(
     const size_t last_key_pos = cached_len + query_pos;
 
     const T *query = q + (query_pos * num_heads + head) * head_dim;
+    __shared__ float s_scores[4096];
 
     // pass 1: max score
     float max_score = -CUDART_INF_F;
@@ -55,6 +56,7 @@ __global__ void self_attention_kernel(
         for (size_t d = 0; d < head_dim; ++d)
             s += llaisys::ops::nvidia::to_float(query[d]) * llaisys::ops::nvidia::to_float(key[d]);
         s *= scale;
+        s_scores[key_pos] = s;
         exp_sum += expf(s - m);
     }
     __shared__ float ssum[256];
@@ -66,18 +68,14 @@ __global__ void self_attention_kernel(
         __syncthreads();
     }
     const float inv_sum = 1.0f / ssum[0];
+    __syncthreads();
 
     // pass 3: 加权输出（每线程负责 value_dim 中的部分 dim）
     T *result = attn_val + (query_pos * num_heads + head) * value_dim;
     for (size_t dim = tid; dim < value_dim; dim += nthreads) {
         float acc = 0.0f;
         for (size_t key_pos = 0; key_pos <= last_key_pos; ++key_pos) {
-            const T *key = k + (key_pos * num_kv_heads + kv_head) * head_dim;
-            float s = 0.0f;
-            for (size_t d = 0; d < head_dim; ++d)
-                s += llaisys::ops::nvidia::to_float(query[d]) * llaisys::ops::nvidia::to_float(key[d]);
-            s *= scale;
-            const float prob = expf(s - m) * inv_sum;
+            const float prob = expf(s_scores[key_pos] - m) * inv_sum;
             const T *value = v + (key_pos * num_kv_heads + kv_head) * value_dim;
             acc += prob * llaisys::ops::nvidia::to_float(value[dim]);
         }

@@ -352,9 +352,14 @@ __global__ void __launch_bounds__(128) linear_gemv_kernel(
     uint16_t *s_in = smem_gemv + 2 * TILE_O * STRIDE;  // [2][TILE_K]
 
     const int tid = threadIdx.x;
-    const size_t o = blockIdx.x * TILE_O + tid;
+    const size_t o_tiles = (out_features + TILE_O - 1) / TILE_O;
+    const size_t m = blockIdx.x / o_tiles;
+    const size_t ot = blockIdx.x % o_tiles;
+    const size_t o = ot * TILE_O + tid;
     float acc = 0.0f;
-    const size_t o0 = blockIdx.x * TILE_O;
+    const size_t o0 = ot * TILE_O;
+    const uint16_t *in_row =
+        reinterpret_cast<const uint16_t *>(in) + m * in_features;
     const bool o_full = o0 + TILE_O <= out_features;
     const size_t k_tiles = (in_features + TILE_K - 1) / TILE_K;
 
@@ -373,8 +378,7 @@ __global__ void __launch_bounds__(128) linear_gemv_kernel(
                            gw + row * in_features + ch * 8);
             }
             if (tid < TILE_K / 8) {
-                const uint16_t *gi =
-                    reinterpret_cast<const uint16_t *>(in) + k0;
+            const uint16_t *gi = in_row + k0;
                 cp_async16(&s_in[buf * TILE_K + tid * 8], gi + tid * 8);
             }
             asm volatile("cp.async.commit_group;\n");
@@ -391,7 +395,7 @@ __global__ void __launch_bounds__(128) linear_gemv_kernel(
             }
             if (tid < TILE_K)
                 s_in[buf * TILE_K + tid] =
-                    (k0 + tid < in_features) ? to_wmma_bits(in[k0 + tid]) : 0;
+                    (k0 + tid < in_features) ? in_row[k0 + tid] : 0;
             asm volatile("cp.async.commit_group;\n");
         }
     };
@@ -427,7 +431,7 @@ __global__ void __launch_bounds__(128) linear_gemv_kernel(
     if (o < out_features) {
         if (bias)
             acc += llaisys::ops::nvidia::to_float(bias[o]);
-        out[o] = llaisys::ops::nvidia::from_float<T>(acc);
+        out[m * out_features + o] = llaisys::ops::nvidia::from_float<T>(acc);
     }
 }
 
@@ -2212,8 +2216,9 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
         }
         return;
     case LLAISYS_DTYPE_BF16:
-        if (batch_size == 1) {
-            const size_t gemv_grid = (out_features + 127) / 128;
+        if (batch_size < 64) {
+            const size_t gemv_grid =
+                batch_size * ((out_features + 127) / 128);
             constexpr size_t gemv_smem =
                 2 * 128 * 72 * sizeof(uint16_t) + 2 * 64 * sizeof(uint16_t);
             static bool gemv_cfg = false;
@@ -2259,8 +2264,9 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             in_features, out_features);
         return;
     case LLAISYS_DTYPE_F16:
-        if (batch_size == 1) {
-            const size_t gemv_grid = (out_features + 127) / 128;
+        if (batch_size < 64) {
+            const size_t gemv_grid =
+                batch_size * ((out_features + 127) / 128);
             constexpr size_t gemv_smem =
                 2 * 128 * 72 * sizeof(uint16_t) + 2 * 64 * sizeof(uint16_t);
             static bool gemv_cfg = false;
