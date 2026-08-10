@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/rope_cpu.hpp"
+#ifdef ENABLE_METAX_API
+#include "../metax/metax_ops.hpp"
+#endif
 
 namespace llaisys::ops {
 
@@ -74,6 +77,12 @@ void rope(
     case LLAISYS_DEVICE_NVIDIA:
         TO_BE_IMPLEMENTED();
         return;
+#endif
+#ifdef ENABLE_METAX_API
+    case LLAISYS_DEVICE_METAX:
+        return metax::rope(
+            out->data(), in->data(), pos_ids->data(), out->dtype(),
+            in->shape()[0], in->shape()[1], in->shape()[2], theta);
 #endif
 
     default:
