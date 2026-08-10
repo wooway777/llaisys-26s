@@ -14,6 +14,63 @@ import io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 
+_TRANSIENT_HTTP_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _http_status_code(error):
+    current = error
+    seen = set()
+
+    while current is not None:
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+
+        response = getattr(current, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None:
+            return status_code
+
+        cause = getattr(current, "__cause__", None)
+        context = getattr(current, "__context__", None)
+        current = cause if cause is not None else context
+
+    return None
+
+
+def _snapshot_download_with_retry(
+    repo_id,
+    max_attempts=5,
+    download_fn=None,
+    sleep_fn=None,
+):
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+
+    download_fn = snapshot_download if download_fn is None else download_fn
+    sleep_fn = time.sleep if sleep_fn is None else sleep_fn
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return download_fn(repo_id)
+        except Exception as error:
+            status_code = _http_status_code(error)
+            if (
+                status_code not in _TRANSIENT_HTTP_STATUS_CODES
+                or attempt == max_attempts
+            ):
+                raise
+
+            delay = min(5 * (2 ** (attempt - 1)), 60)
+            print(
+                f"Hugging Face returned HTTP {status_code}; "
+                f"retrying in {delay}s ({attempt}/{max_attempts})",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(delay)
+
+
 def load_hf_model(model_path=None, device_name="cpu"):
     model_id = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 
@@ -21,7 +78,7 @@ def load_hf_model(model_path=None, device_name="cpu"):
         print(f"Loading model from local path: {model_path}")
     else:
         print(f"Loading model from Hugging Face: {model_id}")
-        model_path = snapshot_download(model_id)
+        model_path = _snapshot_download_with_retry(model_id)
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_path,

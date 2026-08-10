@@ -230,6 +230,8 @@ class Qwen2:
                 token_buffer,
                 len(current_tokens),
             )
+            if next_token < 0:
+                raise RuntimeError("Qwen2 backend inference failed.")
 
             output_tokens.append(next_token)
 
