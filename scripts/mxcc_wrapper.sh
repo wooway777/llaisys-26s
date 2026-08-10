@@ -7,7 +7,7 @@ filtered_args=()
 
 for arg in "$@"; do
     case "${arg}" in
-    -Qunused-arguments | -m64 | -finput-charset=* | -fexec-charset=*)
+    -Qunused-arguments | -m64 | -s | -finput-charset=* | -fexec-charset=*)
         ;;
     -mavx2 | -mf16c | -mfma)
         filtered_args+=("-Xcompiler" "${arg}")
