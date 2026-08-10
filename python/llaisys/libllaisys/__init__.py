@@ -12,8 +12,12 @@ from .llaisys_types import llaisysStream_t
 from .tensor import llaisysTensor_t
 from .tensor import load_tensor
 from .ops import load_ops
+from .models import load_qwen2
 
 
+# ====== ctypes 加载共享库 ======
+# 跨平台方案：动态查找 libllaisys.so（Linux）/ .dll（Win）/ .dylib（Mac）
+# 该模块是 Python↔C++ 的唯一物理边界，所有 argtypes/restype 声明在此完成
 def load_shared_library():
     lib_dir = Path(__file__).parent
 
@@ -38,8 +42,9 @@ LIB_LLAISYS = load_shared_library()
 load_runtime(LIB_LLAISYS)
 load_tensor(LIB_LLAISYS)
 load_ops(LIB_LLAISYS)
+load_qwen2(LIB_LLAISYS)
 
-
+# ====== 导出符号 ======
 __all__ = [
     "LIB_LLAISYS",
     "LlaisysRuntimeAPI",
