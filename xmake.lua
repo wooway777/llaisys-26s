@@ -37,6 +37,9 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +86,9 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -105,7 +111,13 @@ target("llaisys")
 
     set_languages("cxx17")
     set_warnings("all", "error")
+    if is_plat("linux") then
+        add_cxflags("-fopenmp")
+        add_ldflags("-fopenmp", {force = true})
+        add_syslinks("gomp")
+    end
     add_files("src/llaisys/*.cc")
+    add_files("src/models/qwen2/*.cpp")
     set_installdir(".")
 
     
