@@ -38,6 +38,7 @@ if has_config("metax-gpu") then
     set_toolset("ld", "clangxx@" .. mxcc_wrapper)
     set_toolset("sh", "clangxx@" .. mxcc_wrapper)
     add_cxflags("-x", "maca", "--maca-path=" .. maca_path, {force = true})
+    add_cxflags("-fPIC", {force = true})
     add_ldflags("--maca-path=" .. maca_path, {force = true})
 end
 
