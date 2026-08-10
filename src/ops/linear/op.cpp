@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/linear_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/linear_nvidia.cuh"
+#endif
 
 namespace llaisys::ops {
 
@@ -113,8 +116,9 @@ void linear(
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::linear(
+            out->data(), in->data(), weight->data(), bias_data, out->dtype(), m, n, k,
+            core::context().runtime().stream());
 #endif
 
     default:

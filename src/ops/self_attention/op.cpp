@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/self_attention_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/self_attention_nvidia.cuh"
+#endif
 
 namespace llaisys::ops {
 
@@ -121,8 +124,10 @@ void self_attention(
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::selfAttention(
+            attn_val->data(), q->data(), k->data(), v->data(), attn_val->dtype(),
+            q_len, kv_len, num_heads, num_kv_heads, qk_dim, value_dim, scale,
+            core::context().runtime().stream());
 #endif
 
     default:

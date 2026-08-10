@@ -508,11 +508,19 @@ int64_t Qwen2Model::selectNextToken(tensor_t hidden) const {
         max_value,
         logits->view({_meta.voc}));
 
-    CHECK_ARGUMENT(
-        _device_type == LLAISYS_DEVICE_CPU,
-        "Qwen2: token selection currently supports CPU only.");
+    if (_device_type == LLAISYS_DEVICE_CPU) {
+        return *reinterpret_cast<const int64_t *>(max_index->data());
+    }
 
-    return *reinterpret_cast<const int64_t *>(max_index->data());
+    int64_t token = 0;
+    auto &runtime = core::context().runtime();
+    runtime.synchronize();
+    runtime.api()->memcpy_sync(
+        &token,
+        max_index->data(),
+        sizeof(token),
+        LLAISYS_MEMCPY_D2H);
+    return token;
 }
 
 int64_t Qwen2Model::infer(

@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/rope_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/rope_nvidia.cuh"
+#endif
 
 namespace llaisys::ops {
 
@@ -96,8 +99,9 @@ void rope(
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::rope(
+            out->data(), in->data(), pos_ids->data(), out->dtype(), seq_len, num_heads,
+            head_dim, theta, core::context().runtime().stream());
 #endif
 
     default:

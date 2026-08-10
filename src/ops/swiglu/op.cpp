@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/swiglu_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/swiglu_nvidia.cuh"
+#endif
 
 namespace llaisys::ops {
 
@@ -57,8 +60,9 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::swiglu(
+            out->data(), gate->data(), up->data(), out->dtype(), out->numel(),
+            core::context().runtime().stream());
 #endif
 
     default:

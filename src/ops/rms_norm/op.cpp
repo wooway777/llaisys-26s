@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/rms_norm_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/rms_norm_nvidia.cuh"
+#endif
 
 namespace llaisys::ops {
 
@@ -92,8 +95,9 @@ void rms_norm(
 
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::rmsNorm(
+            out->data(), in->data(), weight->data(), out->dtype(), rows, hidden_size,
+            eps, core::context().runtime().stream());
 #endif
 
     default:
