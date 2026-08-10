@@ -15,19 +15,19 @@ __global__ void embeddingKernel(
     size_t numel,
     size_t num_embeddings,
     size_t embedding_dim) {
-    const size_t output_index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (output_index >= numel) {
-        return;
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t output_index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         output_index < numel;
+         output_index += stride) {
+        const size_t index_offset = output_index / embedding_dim;
+        const size_t column = output_index % embedding_dim;
+        const int64_t row = index[index_offset];
+        if (row < 0 || static_cast<size_t>(row) >= num_embeddings) {
+            out[output_index] = T{};
+        } else {
+            out[output_index] = weight[static_cast<size_t>(row) * embedding_dim + column];
+        }
     }
-
-    const size_t index_offset = output_index / embedding_dim;
-    const size_t column = output_index % embedding_dim;
-    const int64_t row = index[index_offset];
-    if (row < 0 || static_cast<size_t>(row) >= num_embeddings) {
-        out[output_index] = T{};
-        return;
-    }
-    out[output_index] = weight[static_cast<size_t>(row) * embedding_dim + column];
 }
 
 template <typename T>
@@ -41,7 +41,10 @@ void launchEmbedding(
     cudaStream_t stream) {
     const size_t numel = num_indices * embedding_dim;
     constexpr unsigned int threads = 256;
-    const auto blocks = static_cast<unsigned int>((numel + threads - 1) / threads);
+    constexpr size_t max_blocks = 65535;
+    const size_t required_blocks = (numel - 1) / threads + 1;
+    const auto blocks = static_cast<unsigned int>(
+        required_blocks < max_blocks ? required_blocks : max_blocks);
     embeddingKernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<T *>(out),
         reinterpret_cast<const int64_t *>(index),

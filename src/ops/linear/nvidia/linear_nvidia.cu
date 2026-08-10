@@ -49,12 +49,11 @@ public:
 thread_local CublasHandle cublas_handle;
 
 template <typename T>
-__global__ void addBiasKernel(T *out, const T *bias, size_t numel, size_t n) {
-    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index < numel) {
-        const float value = llaisys::device::nvidia::toFloat(out[index])
-                          + llaisys::device::nvidia::toFloat(bias[index % n]);
-        out[index] = llaisys::device::nvidia::fromFloat<T>(value);
+__global__ void fillBiasKernel(T *out, const T *bias, size_t numel, size_t n) {
+    size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; index < numel; index += stride) {
+        out[index] = bias[index % n];
     }
 }
 
@@ -66,14 +65,17 @@ void launchBias(
     size_t n,
     cudaStream_t stream) {
     constexpr unsigned int threads = 256;
-    const auto blocks = static_cast<unsigned int>((numel + threads - 1) / threads);
-    addBiasKernel<<<blocks, threads, 0, stream>>>(
+    constexpr size_t max_blocks = 65535;
+    const size_t required_blocks = (numel + threads - 1) / threads;
+    const auto blocks = static_cast<unsigned int>(
+        required_blocks < max_blocks ? required_blocks : max_blocks);
+    fillBiasKernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<T *>(out),
         reinterpret_cast<const T *>(bias),
         numel,
         n);
     llaisys::device::nvidia::checkCuda(
-        cudaGetLastError(), "Linear bias kernel launch failed");
+        cudaGetLastError(), "Linear bias fill kernel launch failed");
 }
 
 cudaDataType_t cudaType(llaisysDataType_t type) {
@@ -89,7 +91,7 @@ cudaDataType_t cudaType(llaisysDataType_t type) {
     }
 }
 
-void addBias(
+void fillBias(
     std::byte *out,
     const std::byte *bias,
     llaisysDataType_t type,
@@ -133,12 +135,31 @@ void linear(
         "Linear: dimensions exceed cuBLAS limits.");
 
     const cudaStream_t cuda_stream = device::nvidia::toCudaStream(stream);
+    const cudaDataType_t data_type = cudaType(type);
+    const size_t numel = m * n;
+
+    // Seed C with the broadcast bias so cuBLAS combines the bias and dot product
+    // in the FP32 accumulator. Adding bias in a second low-precision kernel can
+    // overflow when the dot product is outside F16 even if the final result is not.
+    if (bias != nullptr) {
+        fillBias(out, bias, type, numel, n, cuda_stream);
+    } else if (k == 0) {
+        llaisys::device::nvidia::checkCuda(
+            cudaMemsetAsync(out, 0, numel * utils::dsize(type), cuda_stream),
+            "Linear zero fill failed");
+    }
+
+    // cuBLAS need not accept null/zero-sized input pointers. For K == 0 the
+    // prefill above is already the complete linear result.
+    if (k == 0) {
+        return;
+    }
+
     cublasHandle_t handle = cublas_handle.get();
     checkCublas(cublasSetStream(handle, cuda_stream), "cublasSetStream");
 
     const float alpha = 1.0f;
-    const float beta = 0.0f;
-    const cudaDataType_t data_type = cudaType(type);
+    const float beta = bias == nullptr ? 0.0f : 1.0f;
 #if CUBLAS_VERSION >= 11000
     const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
 #else
@@ -166,8 +187,6 @@ void linear(
             compute_type,
             CUBLAS_GEMM_DEFAULT),
         "cublasGemmEx");
-
-    addBias(out, bias, type, m * n, n, cuda_stream);
 }
 
 } // namespace llaisys::ops::nvidia

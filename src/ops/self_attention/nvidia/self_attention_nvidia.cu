@@ -7,7 +7,10 @@
 
 namespace {
 
-template <typename T>
+constexpr unsigned int ATTENTION_THREADS = 256;
+constexpr unsigned int MAX_ATTENTION_BLOCKS = 65535;
+
+template <typename T, unsigned int BLOCK_SIZE>
 __global__ void selfAttentionKernel(
     T *attn_val,
     const T *q,
@@ -20,73 +23,99 @@ __global__ void selfAttentionKernel(
     size_t qk_dim,
     size_t value_dim,
     float scale) {
-    extern __shared__ float workspace[];
-    float *scores = workspace;
-    float *reduction = scores + kv_len;
+    // Shared-memory use is independent of the KV sequence length.
+    __shared__ float scores[BLOCK_SIZE];
+    __shared__ float reduction[BLOCK_SIZE];
 
-    const size_t query_head = blockIdx.x;
-    const size_t query_index = query_head / num_heads;
-    const size_t head = query_head % num_heads;
-    const size_t heads_per_kv = num_heads / num_kv_heads;
-    const size_t kv_head = head / heads_per_kv;
-    const size_t past_len = kv_len - q_len;
-    const size_t allowed_kv = past_len + query_index + 1;
-    const size_t q_base = query_head * qk_dim;
+    const size_t value_tiles = value_dim / BLOCK_SIZE
+                             + static_cast<size_t>(value_dim % BLOCK_SIZE != 0);
+    const size_t total_work_items = q_len * num_heads * value_tiles;
 
-    float local_max = -INFINITY;
-    for (size_t key_index = threadIdx.x;
-         key_index < allowed_kv;
-         key_index += blockDim.x) {
-        const size_t k_base = (key_index * num_kv_heads + kv_head) * qk_dim;
-        float dot = 0.0f;
-        for (size_t dim = 0; dim < qk_dim; ++dim) {
-            dot += llaisys::device::nvidia::toFloat(q[q_base + dim])
-                 * llaisys::device::nvidia::toFloat(k[k_base + dim]);
-        }
-        const float score = dot * scale;
-        scores[key_index] = score;
-        local_max = fmaxf(local_max, score);
-    }
+    for (size_t work_item = blockIdx.x;
+         work_item < total_work_items;
+         work_item += gridDim.x) {
+        const size_t query_head = work_item / value_tiles;
+        const size_t value_tile = work_item % value_tiles;
+        const size_t query_index = query_head / num_heads;
+        const size_t head = query_head % num_heads;
+        const size_t heads_per_kv = num_heads / num_kv_heads;
+        const size_t kv_head = head / heads_per_kv;
+        const size_t past_len = kv_len - q_len;
+        const size_t allowed_kv = past_len + query_index + 1;
+        const size_t q_base = query_head * qk_dim;
+        const size_t value_index = value_tile * BLOCK_SIZE + threadIdx.x;
 
-    reduction[threadIdx.x] = local_max;
-    __syncthreads();
-    for (unsigned int offset = blockDim.x / 2; offset > 0; offset /= 2) {
-        if (threadIdx.x < offset) {
-            reduction[threadIdx.x] = fmaxf(reduction[threadIdx.x], reduction[threadIdx.x + offset]);
-        }
-        __syncthreads();
-    }
-    const float max_score = reduction[0];
-
-    float local_sum = 0.0f;
-    for (size_t key_index = threadIdx.x;
-         key_index < allowed_kv;
-         key_index += blockDim.x) {
-        const float exp_value = expf(scores[key_index] - max_score);
-        scores[key_index] = exp_value;
-        local_sum += exp_value;
-    }
-    reduction[threadIdx.x] = local_sum;
-    __syncthreads();
-    for (unsigned int offset = blockDim.x / 2; offset > 0; offset /= 2) {
-        if (threadIdx.x < offset) {
-            reduction[threadIdx.x] += reduction[threadIdx.x + offset];
-        }
-        __syncthreads();
-    }
-    const float inv_exp_sum = 1.0f / reduction[0];
-
-    for (size_t value_index = threadIdx.x;
-         value_index < value_dim;
-         value_index += blockDim.x) {
+        float running_max = -INFINITY;
+        float running_sum = 0.0f;
         float result = 0.0f;
-        for (size_t key_index = 0; key_index < allowed_kv; ++key_index) {
-            const size_t v_offset = (key_index * num_kv_heads + kv_head) * value_dim + value_index;
-            result += scores[key_index]
-                    * llaisys::device::nvidia::toFloat(v[v_offset]);
+
+        for (size_t key_base = 0; key_base < allowed_kv; key_base += BLOCK_SIZE) {
+            const size_t key_index = key_base + threadIdx.x;
+            float score = -INFINITY;
+            if (key_index < allowed_kv) {
+                const size_t k_base =
+                    (key_index * num_kv_heads + kv_head) * qk_dim;
+                float dot = 0.0f;
+                for (size_t dim = 0; dim < qk_dim; ++dim) {
+                    dot += llaisys::device::nvidia::toFloat(q[q_base + dim])
+                         * llaisys::device::nvidia::toFloat(k[k_base + dim]);
+                }
+                score = dot * scale;
+            }
+            scores[threadIdx.x] = score;
+            reduction[threadIdx.x] = score;
+            __syncthreads();
+
+            for (unsigned int offset = BLOCK_SIZE / 2; offset > 0; offset /= 2) {
+                if (threadIdx.x < offset) {
+                    reduction[threadIdx.x] = fmaxf(
+                        reduction[threadIdx.x], reduction[threadIdx.x + offset]);
+                }
+                __syncthreads();
+            }
+
+            const float tile_max = reduction[0];
+            const float new_max = fmaxf(running_max, tile_max);
+            const float previous_scale = running_sum == 0.0f
+                ? 0.0f : expf(running_max - new_max);
+            const float weight = key_index < allowed_kv
+                ? expf(scores[threadIdx.x] - new_max) : 0.0f;
+            __syncthreads();
+            scores[threadIdx.x] = weight;
+            reduction[threadIdx.x] = weight;
+            __syncthreads();
+
+            for (unsigned int offset = BLOCK_SIZE / 2; offset > 0; offset /= 2) {
+                if (threadIdx.x < offset) {
+                    reduction[threadIdx.x] += reduction[threadIdx.x + offset];
+                }
+                __syncthreads();
+            }
+
+            float tile_result = 0.0f;
+            if (value_index < value_dim) {
+                const size_t tile_size = allowed_kv - key_base < BLOCK_SIZE
+                    ? allowed_kv - key_base : BLOCK_SIZE;
+                for (size_t tile_key = 0; tile_key < tile_size; ++tile_key) {
+                    const size_t v_offset =
+                        ((key_base + tile_key) * num_kv_heads + kv_head)
+                        * value_dim + value_index;
+                    tile_result += scores[tile_key]
+                                 * llaisys::device::nvidia::toFloat(v[v_offset]);
+                }
+            }
+            result = result * previous_scale + tile_result;
+            running_sum = running_sum * previous_scale + reduction[0];
+            running_max = new_max;
+            __syncthreads();
         }
-        const size_t out_offset = query_head * value_dim + value_index;
-        attn_val[out_offset] = llaisys::device::nvidia::fromFloat<T>(result * inv_exp_sum);
+
+        if (value_index < value_dim) {
+            const size_t out_offset = query_head * value_dim + value_index;
+            attn_val[out_offset] = llaisys::device::nvidia::fromFloat<T>(
+                result / running_sum);
+        }
+        __syncthreads();
     }
 }
 
@@ -104,21 +133,25 @@ void launchSelfAttention(
     size_t value_dim,
     float scale,
     cudaStream_t stream) {
-    constexpr unsigned int threads = 256;
-    const size_t shared_bytes = (kv_len + threads) * sizeof(float);
-    const auto blocks = static_cast<unsigned int>(q_len * num_heads);
-    selfAttentionKernel<<<blocks, threads, shared_bytes, stream>>>(
-        reinterpret_cast<T *>(attn_val),
-        reinterpret_cast<const T *>(q),
-        reinterpret_cast<const T *>(k),
-        reinterpret_cast<const T *>(v),
-        q_len,
-        kv_len,
-        num_heads,
-        num_kv_heads,
-        qk_dim,
-        value_dim,
-        scale);
+    const size_t value_tiles = value_dim / ATTENTION_THREADS
+                             + static_cast<size_t>(value_dim % ATTENTION_THREADS != 0);
+    const size_t total_work_items = q_len * num_heads * value_tiles;
+    const auto blocks = static_cast<unsigned int>(
+        total_work_items < MAX_ATTENTION_BLOCKS
+            ? total_work_items : MAX_ATTENTION_BLOCKS);
+    selfAttentionKernel<T, ATTENTION_THREADS>
+        <<<blocks, ATTENTION_THREADS, 0, stream>>>(
+            reinterpret_cast<T *>(attn_val),
+            reinterpret_cast<const T *>(q),
+            reinterpret_cast<const T *>(k),
+            reinterpret_cast<const T *>(v),
+            q_len,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            qk_dim,
+            value_dim,
+            scale);
     llaisys::device::nvidia::checkCuda(
         cudaGetLastError(), "Self-attention kernel launch failed");
 }

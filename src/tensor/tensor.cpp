@@ -37,11 +37,13 @@ tensor_t Tensor::create(const std::vector<size_t> &shape,
 }
 
 std::byte *Tensor::data() {
-    return _storage->memory() + _offset;
+    std::byte *memory = _storage->memory();
+    return memory == nullptr ? nullptr : memory + _offset;
 }
 
 const std::byte *Tensor::data() const {
-    return _storage->memory() + _offset;
+    const std::byte *memory = _storage->memory();
+    return memory == nullptr ? nullptr : memory + _offset;
 }
 
 size_t Tensor::ndim() const {

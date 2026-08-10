@@ -69,8 +69,8 @@ void self_attention(
         "Self Attention: kv length must not be smaller than q length.");
 
     CHECK_ARGUMENT(
-        q_len > 0 && qk_dim > 0 && value_dim > 0,
-        "Self Attention: tensor dimensions must be positive.");
+        q_len > 0 && num_heads > 0 && qk_dim > 0 && value_dim > 0,
+        "Self Attention: query dimensions must be positive.");
 
     // Query Head 必须能平均分配给 KV Head。
     CHECK_ARGUMENT(

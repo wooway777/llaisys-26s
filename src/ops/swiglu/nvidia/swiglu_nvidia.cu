@@ -9,8 +9,10 @@ namespace {
 
 template <typename T>
 __global__ void swigluKernel(T *out, const T *gate, const T *up, size_t numel) {
-    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index < numel) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < numel;
+         index += stride) {
         const float gate_value = llaisys::device::nvidia::toFloat(gate[index]);
         const float up_value = llaisys::device::nvidia::toFloat(up[index]);
         const float silu = gate_value / (1.0f + expf(-gate_value));
@@ -26,7 +28,10 @@ void launchSwiglu(
     size_t numel,
     cudaStream_t stream) {
     constexpr unsigned int threads = 256;
-    const auto blocks = static_cast<unsigned int>((numel + threads - 1) / threads);
+    constexpr size_t max_blocks = 65535;
+    const size_t required_blocks = (numel - 1) / threads + 1;
+    const auto blocks = static_cast<unsigned int>(
+        required_blocks < max_blocks ? required_blocks : max_blocks);
     swigluKernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<T *>(out),
         reinterpret_cast<const T *>(gate),
