@@ -28,14 +28,15 @@ option_end()
 if has_config("metax-gpu") then
     local maca_path = os.getenv("MACA_PATH") or "/opt/maca"
     local mxcc = path.join(maca_path, "mxgpu_llvm", "bin", "mxcc")
+    local mxcc_wrapper = path.join(os.scriptdir(), "scripts", "mxcc_wrapper.sh")
 
     add_defines("ENABLE_METAX_API")
     -- mxcc is Clang-compatible, but its executable name is unknown to Xmake.
     -- Prefixing the program with the tool kind selects Xmake's Clang adapters.
-    set_toolset("cc", "clang@" .. mxcc)
-    set_toolset("cxx", "clang@" .. mxcc)
-    set_toolset("ld", "clangxx@" .. mxcc)
-    set_toolset("sh", "clangxx@" .. mxcc)
+    set_toolset("cc", "clang@" .. mxcc_wrapper)
+    set_toolset("cxx", "clang@" .. mxcc_wrapper)
+    set_toolset("ld", "clangxx@" .. mxcc_wrapper)
+    set_toolset("sh", "clangxx@" .. mxcc_wrapper)
     add_cxflags("-x", "maca", "--maca-path=" .. maca_path, {force = true})
     add_ldflags("--maca-path=" .. maca_path, {force = true})
 end
