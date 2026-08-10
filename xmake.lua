@@ -18,6 +18,25 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- MetaX MACA --
+option("metax-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX GPU")
+option_end()
+
+if has_config("metax-gpu") then
+    local maca_path = os.getenv("MACA_PATH") or "/opt/maca"
+    local mxcc = path.join(maca_path, "mxgpu_llvm", "bin", "mxcc")
+
+    add_defines("ENABLE_METAX_API")
+    set_toolset("cc", mxcc)
+    set_toolset("cxx", mxcc)
+    set_toolset("ld", mxcc)
+    add_cxflags("-x", "maca", "--maca-path=" .. maca_path, {force = true})
+    add_ldflags("--maca-path=" .. maca_path, {force = true})
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -45,6 +64,9 @@ target("llaisys-device")
     end
 
     add_files("src/device/*.cpp")
+    if has_config("metax-gpu") then
+        add_files("src/device/metax/*.cpp")
+    end
 
     on_install(function (target) end)
 target_end()
