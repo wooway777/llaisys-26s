@@ -1,0 +1,96 @@
+#include "linear_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+#include "../../../utils.hpp"
+
+#include <mcblas/mcblas.h>
+
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+void checkMcblas(mcblasStatus_t status, const char *operation) {
+    if (status != MCBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(operation) + " (mcBLAS status " +
+                                 std::to_string(static_cast<int>(status)) + ")");
+    }
+}
+
+template <typename T>
+__global__ void addBiasKernel(T *out, const T *bias, size_t count, size_t width) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        out[i] = detail::fromFloat<T>(detail::toFloat(out[i]) + detail::toFloat(bias[i % width]));
+    }
+}
+
+template <typename T>
+void addBias(std::byte *out, const std::byte *bias, size_t rows, size_t width,
+             mcStream_t stream) {
+    if (bias == nullptr || rows == 0 || width == 0) return;
+    constexpr unsigned int block_size = 256;
+    const size_t count = rows * width;
+    addBiasKernel<<<detail::gridSize(count, block_size), block_size, 0, stream>>>(
+        reinterpret_cast<T *>(out), reinterpret_cast<const T *>(bias), count, width);
+    detail::checkLaunch("MetaX linear bias kernel launch failed");
+}
+
+using MetaxDataType = decltype(MACA_R_32F);
+
+MetaxDataType dataType(llaisysDataType_t type) {
+    switch (type) {
+    case LLAISYS_DTYPE_F32: return MACA_R_32F;
+    case LLAISYS_DTYPE_F16: return MACA_R_16F;
+    case LLAISYS_DTYPE_BF16: return MACA_R_16BF;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+} // namespace
+
+void linear(std::byte *out, const std::byte *in, const std::byte *weight,
+            const std::byte *bias, llaisysDataType_t type,
+            size_t rows, size_t inner, size_t width, llaisysStream_t stream) {
+    constexpr size_t int_max = static_cast<size_t>(std::numeric_limits<int>::max());
+    if (rows > int_max || inner > int_max || width > int_max) {
+        throw std::invalid_argument("Linear: matrix dimension exceeds mcBLAS int range.");
+    }
+    if (rows == 0 || width == 0) return;
+
+    const auto s = detail::stream(stream);
+    mcblasHandle_t handle = nullptr;
+    checkMcblas(mcblasCreate(&handle), "mcblasCreate failed");
+    try {
+        checkMcblas(mcblasSetStream(handle, s), "mcblasSetStream failed");
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        const MetaxDataType data_type = dataType(type);
+
+        // Row-major out = in * weight^T. Viewing the same storage as column-major
+        // computes out^T = weight * in^T without materializing transposes.
+        checkMcblas(
+            mcblasGemmEx(handle,
+                         MCBLAS_OP_T, MCBLAS_OP_N,
+                         static_cast<int>(width), static_cast<int>(rows), static_cast<int>(inner),
+                         &alpha,
+                         weight, data_type, static_cast<int>(inner),
+                         in, data_type, static_cast<int>(inner),
+                         &beta,
+                         out, data_type, static_cast<int>(width),
+                         MCBLAS_COMPUTE_32F, MCBLAS_GEMM_DEFAULT),
+            "mcblasGemmEx failed");
+
+        switch (type) {
+        case LLAISYS_DTYPE_F32: addBias<float>(out, bias, rows, width, s); break;
+        case LLAISYS_DTYPE_F16: addBias<__half>(out, bias, rows, width, s); break;
+        case LLAISYS_DTYPE_BF16: addBias<detail::bfloat16>(out, bias, rows, width, s); break;
+        default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+        }
+    } catch (...) {
+        mcblasDestroy(handle);
+        throw;
+    }
+    checkMcblas(mcblasDestroy(handle), "mcblasDestroy failed");
+}
+} // namespace llaisys::ops::metax

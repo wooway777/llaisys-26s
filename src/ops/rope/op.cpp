@@ -7,6 +7,9 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/rope_nvidia.cuh"
 #endif
+#ifdef ENABLE_METAX_API
+#include "metax/rope_metax.hpp"
+#endif
 #include <cmath>
 
 namespace llaisys::ops {
@@ -36,6 +39,12 @@ void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
         return nvidia::rope(out->data(), in->data(), pos_ids->data(), theta, out->dtype(),
                             out->shape()[0], out->shape()[1], out->shape()[2],
                             llaisys::core::context().runtime().stream());
+#endif
+#ifdef ENABLE_METAX_API
+    case LLAISYS_DEVICE_METAX:
+        return metax::rope(out->data(), in->data(), pos_ids->data(), theta, out->dtype(),
+                           out->shape()[0], out->shape()[1], out->shape()[2],
+                           llaisys::core::context().runtime().stream());
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

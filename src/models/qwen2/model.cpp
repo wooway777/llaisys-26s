@@ -37,6 +37,9 @@ Qwen2Model::Qwen2Model(
 #ifdef ENABLE_NVIDIA_API
         && device_ != LLAISYS_DEVICE_NVIDIA
 #endif
+#ifdef ENABLE_METAX_API
+        && device_ != LLAISYS_DEVICE_METAX
+#endif
     ) {
         throw std::invalid_argument("unsupported Qwen2 inference device");
     }
