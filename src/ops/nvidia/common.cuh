@@ -1,0 +1,88 @@
+#pragma once
+
+#include "llaisys.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+
+namespace llaisys::ops::nvidia {
+
+inline void checkCuda(cudaError_t err, const char *expr) {
+    if (err != cudaSuccess) {
+        std::cerr << "[ERROR] CUDA call failed: " << expr
+                  << ", error: " << cudaGetErrorString(err) << std::endl;
+        throw std::runtime_error("CUDA call failed");
+    }
+}
+
+#define LLAISYS_CUDA_CHECK(expr) ::llaisys::ops::nvidia::checkCuda((expr), #expr)
+
+inline void checkSupportedFloatDtype(llaisysDataType_t dtype) {
+    if (dtype != LLAISYS_DTYPE_F32
+        && dtype != LLAISYS_DTYPE_F16
+        && dtype != LLAISYS_DTYPE_BF16) {
+        throw std::invalid_argument("NVIDIA op only supports f32/f16/bf16 for now");
+    }
+}
+
+inline int blocksFor(size_t n, int threads = 256) {
+    return static_cast<int>((n + threads - 1) / threads);
+}
+
+__device__ inline float bf16ToF32(uint16_t value) {
+    uint32_t bits = static_cast<uint32_t>(value) << 16;
+    return __uint_as_float(bits);
+}
+
+__device__ inline uint16_t f32ToBf16(float value) {
+    uint32_t bits = __float_as_uint(value);
+    uint32_t rounding_bias = 0x00007FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+__device__ inline float loadScalar(
+    const std::byte *base,
+    size_t idx,
+    llaisysDataType_t dtype) {
+    switch (dtype) {
+    case LLAISYS_DTYPE_F32:
+        return reinterpret_cast<const float *>(base)[idx];
+    case LLAISYS_DTYPE_F16:
+        return __half2float(reinterpret_cast<const __half *>(base)[idx]);
+    case LLAISYS_DTYPE_BF16:
+        return bf16ToF32(reinterpret_cast<const uint16_t *>(base)[idx]);
+    default:
+        return 0.0f;
+    }
+}
+
+__device__ inline void storeScalar(
+    std::byte *base,
+    size_t idx,
+    llaisysDataType_t dtype,
+    float value) {
+    switch (dtype) {
+    case LLAISYS_DTYPE_F32:
+        reinterpret_cast<float *>(base)[idx] = value;
+        break;
+    case LLAISYS_DTYPE_F16:
+        reinterpret_cast<__half *>(base)[idx] = __float2half(value);
+        break;
+    case LLAISYS_DTYPE_BF16:
+        reinterpret_cast<uint16_t *>(base)[idx] = f32ToBf16(value);
+        break;
+    default:
+        break;
+    }
+}
+
+inline cudaStream_t toCudaStream(llaisysStream_t stream) {
+    return reinterpret_cast<cudaStream_t>(stream);
+}
+
+} // namespace llaisys::ops::nvidia
