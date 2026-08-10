@@ -164,14 +164,14 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    const std::vector<size_t>& shape = this->shape();    
-    const std::vector<ptrdiff_t>& strides = this->strides();
+    const std::vector<size_t> &shape = this->shape();
+    const std::vector<ptrdiff_t> &strides = this->strides();
     const size_t ndim = shape.size();
     ptrdiff_t stride = 1;
 
-    for (int i = ndim - 1; i >= 0; i--) {
-        if (strides[i] != stride) { return false; }   
-        stride *= shape[i];
+    for (size_t i = ndim; i-- > 0;) {
+        if (strides[i] != stride) { return false; }
+        stride *= static_cast<ptrdiff_t>(shape[i]);
     }
 
     return true;
