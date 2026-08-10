@@ -22,7 +22,8 @@ target("llaisys-ops-cpu")
             "-Wno-unknown-pragmas",
             "-mavx2",
             "-mf16c",
-            "-mfma"
+            "-mfma",
+            {force = true}
         )
     end
 
