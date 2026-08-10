@@ -1,13 +1,16 @@
-import llaisys
-import torch
-from test_utils import *
 import argparse
-from ctypes import c_float, c_void_p, cast, memset, sizeof, string_at
+from ctypes import c_float, c_ubyte, c_void_p, cast, memset, sizeof, string_at
+
+import llaisys
 
 
 def test_basic_runtime_api(device_name: str = "cpu"):
-
-    api = llaisys.RuntimeAPI(llaisys_device(device_name))
+    device_type = (
+        llaisys.DeviceType.CPU
+        if device_name == "cpu"
+        else llaisys.DeviceType.NVIDIA
+    )
+    api = llaisys.RuntimeAPI(device_type)
 
     ndev = api.get_device_count()
     print(f"Found {ndev} {device_name} devices")
@@ -29,15 +32,17 @@ def test_basic_runtime_api(device_name: str = "cpu"):
 
 
 def test_memcpy(api, size_bytes: int):
-    a = torch.zeros((size_bytes,), dtype=torch.uint8, device=torch_device("cpu"))
-    b = torch.ones_like(a)
+    host_a = (c_ubyte * size_bytes)()
+    host_b = (c_ubyte * size_bytes)()
+    memset(host_a, 0xA5, size_bytes)
+    memset(host_b, 0, size_bytes)
     device_a = api.malloc_device(size_bytes)
     device_b = api.malloc_device(size_bytes)
     try:
         # a -> device_a
         api.memcpy_sync(
             device_a,
-            a.data_ptr(),
+            cast(host_a, c_void_p),
             size_bytes,
             llaisys.MemcpyKind.H2D,
         )
@@ -50,13 +55,13 @@ def test_memcpy(api, size_bytes: int):
         )
         # device_b -> b
         api.memcpy_sync(
-            b.data_ptr(),
+            cast(host_b, c_void_p),
             device_b,
             size_bytes,
             llaisys.MemcpyKind.D2H,
         )
 
-        torch.testing.assert_close(a, b)
+        assert bytes(host_a) == bytes(host_b)
     finally:
         api.free_device(device_b)
         api.free_device(device_a)
@@ -143,5 +148,5 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia"], type=str)
     args = parser.parse_args()
     test_basic_runtime_api(args.device)
-    
+
     print("\033[92mTest passed!\033[0m\n")
