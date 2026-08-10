@@ -7,7 +7,7 @@ filtered_args=()
 
 for arg in "$@"; do
     case "${arg}" in
-    -Qunused-arguments)
+    -Qunused-arguments | -m64)
         ;;
     *)
         filtered_args+=("${arg}")
