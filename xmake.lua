@@ -95,6 +95,22 @@ target("llaisys-ops")
     on_install(function (target) end)
 target_end()
 
+target("llaisys-models")
+    set_kind("static")
+    add_deps("llaisys-ops")
+
+    set_languages("cxx17")
+    set_warnings("all", "error")
+
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+    add_files("src/models/*/*.cpp")
+
+    on_install(function (target) end)
+target_end()
+
 target("llaisys")
     set_kind("shared")
     add_deps("llaisys-utils")
@@ -102,21 +118,21 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    add_deps("llaisys-models")
 
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")
     set_installdir(".")
 
+    after_build(function (target)
+        print("Copying llaisys to python/llaisys/libllaisys/ ..")
+        os.cp(target:targetfile(), "python/llaisys/libllaisys/")
+    end)
     
     after_install(function (target)
         -- copy shared library to python package
         print("Copying llaisys to python/llaisys/libllaisys/ ..")
-        if is_plat("windows") then
-            os.cp("bin/*.dll", "python/llaisys/libllaisys/")
-        end
-        if is_plat("linux") then
-            os.cp("lib/*.so", "python/llaisys/libllaisys/")
-        end
+        os.cp(target:targetfile(), "python/llaisys/libllaisys/")
     end)
 target_end()
