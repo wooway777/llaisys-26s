@@ -9,6 +9,10 @@
 #include "nvidia/embedding_nvidia.cuh"
 #endif
 
+#ifdef ENABLE_ILUVATAR_API
+#include "iluvatar/embedding_iluvatar.cuh"
+#endif
+
 namespace llaisys::ops {
 void embedding(tensor_t out, tensor_t index, tensor_t weight) {
     // 所有张量必须位于相同设备。
@@ -81,6 +85,17 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
         weight->shape()[0],
         weight->shape()[1],
         weight->elementSize());
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
+        return iluvatar::embedding(
+            out->data(),
+            index->data(),
+            weight->data(),
+            index->numel(),
+            weight->shape()[0],
+            weight->shape()[1],
+            weight->elementSize());
 #endif
 
     default:
