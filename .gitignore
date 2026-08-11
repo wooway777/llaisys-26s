@@ -31,6 +31,9 @@ cache/
 #GGUF
 *.gguf
 
+# Local model weights (large, downloaded artifacts)
+model/
+
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
