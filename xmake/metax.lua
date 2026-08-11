@@ -1,4 +1,4 @@
-local maca_path = "/opt/maca"
+local maca_path = os.getenv("MACA_PATH") or "/opt/maca"
 local mxcc = path.join(maca_path, "mxgpu_llvm/bin/mxcc")
 local gpu_dependency_patterns = {
     "include/**.h",
