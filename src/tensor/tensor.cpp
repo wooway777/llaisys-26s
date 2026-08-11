@@ -301,18 +301,79 @@ void Tensor::load(const void *src_) {
 }
 
 tensor_t Tensor::contiguous() const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (isContiguous()) {
+        return std::shared_ptr<Tensor>(new Tensor(_meta, _storage, _offset));
+    }
+
+    auto out = Tensor::create(_meta.shape, _meta.dtype, deviceType(), deviceId());
+    core::context().setDevice(deviceType(), deviceId());
+    auto api = core::context().runtime().api();
+    const llaisysMemcpyKind_t kind =
+        deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_D2D;
+    const size_t esize = elementSize();
+
+    std::vector<size_t> idx(ndim(), 0);
+    for (size_t flat = 0; flat < numel(); flat++) {
+        ptrdiff_t off = 0;
+        for (size_t d = 0; d < ndim(); d++) {
+            off += static_cast<ptrdiff_t>(idx[d]) * _meta.strides[d];
+        }
+        api->memcpy_sync(out->data() + flat * esize,
+                         this->data() + off * static_cast<ptrdiff_t>(esize),
+                         esize, kind);
+        for (size_t d = ndim(); d-- > 0;) {
+            if (++idx[d] < _meta.shape[d]) {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    return out;
 }
 
 tensor_t Tensor::reshape(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+        try {
+        return this->view(shape);
+    } catch (const std::invalid_argument &) {
+        
+        return this->contiguous()->view(shape);
+    }
 }
 
 tensor_t Tensor::to(llaisysDeviceType_t device_type, int device) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (device == -1) {
+        device = (device_type == deviceType()) ? deviceId() : 0;
+    }
+    if (device_type == deviceType() && device == deviceId()) {
+        return std::shared_ptr<Tensor>(new Tensor(_meta, _storage, _offset));
+    }
+
+    auto out = Tensor::create(_meta.shape, _meta.dtype, device_type, device);
+  
+    auto src = this->contiguous();
+
+    const bool src_host = deviceType() == LLAISYS_DEVICE_CPU;
+    const bool dst_host = device_type == LLAISYS_DEVICE_CPU;
+    llaisysMemcpyKind_t kind;
+    if (src_host && dst_host) {
+        kind = LLAISYS_MEMCPY_H2H;
+    } else if (src_host) {
+        kind = LLAISYS_MEMCPY_H2D;
+    } else if (dst_host) {
+        kind = LLAISYS_MEMCPY_D2H;
+    } else {
+        kind = LLAISYS_MEMCPY_D2D;
+    }
+
+
+    if (!dst_host) {
+        core::context().setDevice(device_type, device);
+    } else {
+        core::context().setDevice(deviceType(), deviceId());
+    }
+    core::context().runtime().api()->memcpy_sync(
+        out->data(), src->data(), numel() * elementSize(), kind);
+    return out;
 }
 
 } // namespace llaisys

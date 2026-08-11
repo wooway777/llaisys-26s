@@ -5,6 +5,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/rearrange_cpu.hpp"
+#include "nvidia/rearrange_nvidia.cuh"
 
 namespace llaisys::ops {
 void rearrange(tensor_t out, tensor_t in) {
