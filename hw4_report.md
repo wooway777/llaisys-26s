@@ -2,7 +2,7 @@
 
 ## 概述
 
-本作业为 LLAISYS 框架接入 CUDA 后端，包含三部分：CUDA Runtime API、8 个算子的 CUDA 内核、Qwen2 模型 CUDA 推理。环境为 NVIDIA RTX A6000 ×2、CUDA 12.4。
+本作业为 LLAISYS 框架接入 CUDA 后端，包含三部分：CUDA Runtime API、8 个算子的 CUDA 内核、Qwen2 模型 CUDA 推理。主平台为 NVIDIA RTX A6000 ×2（CUDA 12.4）；第二平台选择 **Iluvatar 天数智芯（智铠100 / MR-V100，CoreX SDK）**。
 
 ## 实现内容
 
@@ -37,9 +37,17 @@
 
 `src/models/qwen2/qwen2.cpp` 中有 5 处直接对设备指针做 `std::memcpy` 或 host 直写/直读的地方（KV cache 扩容、新 k/v 写入 cache、pos 位置填充、token 输入、argmax 结果读取），在 GPU 上会崩溃。全部改为通过 `core::context().runtime().api()->memcpy_sync` 按 `H2D/D2D/D2H` 拷贝。
 
+### 4. 第二平台：Iluvatar 天数智芯（智铠100 / MR-V100）
+
+Iluvatar 智铠 100 提供 **CUDA 兼容** 的 CoreX SDK（CUDA Runtime 10.2 API，`cuda_runtime.h` / `cuda_fp16.h` / `cuda_bf16.h`，`libcudart.so`），因此**不需要新增设备后端**：直接复用上文的 NVIDIA device 抽象、`LLAISYS_DEVICE_NVIDIA` 分发与 8 个 CUDA 内核，仅换一套编译工具链。
+
+- 编译：CoreX 自带的 `clang -x ivcore --std=c++17 --cuda-path=/usr/local/corex` 编译 `.cu` 内核；C++ 文件用 g++ 编译。
+- 链接：`-lcudart` 必须放在 objects **之后**（Ubuntu `--as-needed` 会丢弃前置位置的库）。
+- 构建脚本：`scripts/build_iluvatar.sh`，产出一个可在智铠 100 上运行的 `lib/libllaisys.so`。
+
 ## 复现步骤
 
-### 构建
+### NVIDIA 构建
 
 ```bash
 xmake f --nv-gpu=y
@@ -49,7 +57,7 @@ pip install ./python/
 export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 ```
 
-### 测试
+### NVIDIA 测试
 
 ```bash
 python test/test_runtime.py --device nvidia
@@ -68,7 +76,28 @@ python test/test_infer.py --model <model_dir> --test --device nvidia
 
 （CPU 侧默认构建 `xmake` 即可，对应 CI 的 Assignment 0–3。）
 
+### Iluvatar 构建与测试
+
+在装有 CoreX SDK 的机器上（本报告使用智铠100 / MR-V100，Driver 4.4.0，CUDA Runtime 10.2）：
+
+```bash
+bash scripts/build_iluvatar.sh
+pip install ./python/
+export LD_LIBRARY_PATH=/usr/local/corex/lib64:$LD_LIBRARY_PATH
+```
+
+Iluvatar 的 API 与 CUDA 兼容，直接沿用 NVIDIA 的设备分发与内核，因此测试命令与 NVIDIA 一致（`--device nvidia` 即走到同一套 `LLAISYS_DEVICE_NVIDIA` 实现）：
+
+```bash
+python test/test_runtime.py --device nvidia
+python test/ops/add.py --device nvidia
+# ... 8 个算子同 NVIDIA 侧
+python test/test_infer.py --model <model_dir> --test --device nvidia
+```
+
 ## 结果
+
+### NVIDIA（RTX A6000 ×2，CUDA 12.4）
 
 | 测试 | 结果 |
 |---|---|
@@ -79,13 +108,22 @@ python test/test_infer.py --model <model_dir> --test --device nvidia
 | `test_infer.py --test --device cpu`（回归） | ✅ 通过 |
 | CI（默认 CPU 构建）Assignment 0/1/2/3 | ✅ 通过 |
 
+### Iluvatar（智铠100 / MR-V100，CoreX）
+
+| 测试 | 结果 |
+|---|---|
+| `test_runtime.py --device nvidia` | ✅ 发现 1 块设备，memcpy 全部通过 |
+| 8 个算子 vs CPU 参照（f32） | ✅ 8/8 通过，max\|diff\| ≈ 1e-6 ~ 1e-7 |
+| Qwen2 模型推理 | ✅ DeepSeek-R1-Distill-Qwen-1.5B 生成结果与 NVIDIA 完全一致（续写 token 逐位相同，解码文本相同） |
+
 ## 支持平台与状态
 
 | 平台 | 状态 |
 |---|---|
 | **Nvidia**（RTX A6000 ×2，CUDA 12.4） | ✅ 已完成，Runtime API / 算子 / 模型推理全部通过 |
-| **第二平台**（Metax 沐曦 / Iluvatar 天数智芯 / Moore Threads 摩尔线程 之一） | ⏳ 留白：本机无对应硬件与 SDK，待申请到算力后实现 |
+| **Iluvatar 天数智芯**（智铠100 / MR-V100，CoreX SDK） | ✅ 已完成，复用 CUDA 兼容 API 与内核，CoreX 工具链构建并通过全部验证 |
 
 ## 说明
 
 - `test/ops/self_attention.py` 的因果掩码 `temp_mask` 原先生成在 CPU 上，`--device nvidia` 时会因 device 不一致报错（上游代码同样存在），已修复为 `device=query.device`。
+- Iluvatar 平台因 API 与 CUDA 兼容，不新增 `src/device/` 后端，仅提供 `scripts/build_iluvatar.sh` 作为第二平台构建入口。
