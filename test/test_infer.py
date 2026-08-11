@@ -11,7 +11,7 @@ import llaisys
 import sys
 import io
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
 
 
 def load_hf_model(model_path=None, device_name="cpu"):
