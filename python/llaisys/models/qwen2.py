@@ -115,26 +115,27 @@ class Qwen2:
         files = sorted(self._model_path.glob("*.safetensors"))
         assert files, FileNotFoundError()
 
-        with safe_open(files[0], framework="pt", device="cpu") as data:
-            for name in data.keys():
-                if name not in expected_shapes:
-                    continue
-                assert name not in self._weight_tensors
-                tensor_slice = data.get_slice(name)
-                shape = tuple(int(dim) for dim in tensor_slice.get_shape())
-                dtype = tensor_slice.get_dtype()
-                assert shape == expected_shapes[name], f'Shape mismatch for weight: {name}'
-                assert dtype == self._safetensors_dtype, f'Dtype mismatch for weight: {name}'
-                
-                source = data.get_tensor(name).contiguous()
-                tensor = Tensor(
-                    shape,
-                    dtype=self._dtype,
-                    device=self._device,
-                    device_id=self._device_id,
-                )
-                tensor.load(c_void_p(source.data_ptr()))
-                self._weight_tensors[name] = tensor
+        for file in files:
+            with safe_open(file, framework="pt", device="cpu") as data:
+                for name in data.keys():
+                    if name not in expected_shapes:
+                        continue
+                    assert name not in self._weight_tensors
+                    tensor_slice = data.get_slice(name)
+                    shape = tuple(int(dim) for dim in tensor_slice.get_shape())
+                    dtype = tensor_slice.get_dtype()
+                    assert shape == expected_shapes[name], f'Shape mismatch for weight: {name}'
+                    assert dtype == self._safetensors_dtype, f'Dtype mismatch for weight: {name}'
+
+                    source = data.get_tensor(name).contiguous()
+                    tensor = Tensor(
+                        shape,
+                        dtype=self._dtype,
+                        device=self._device,
+                        device_id=self._device_id,
+                    )
+                    tensor.load(c_void_p(source.data_ptr()))
+                    self._weight_tensors[name] = tensor
 
         assert set(expected_shapes.keys()) <= set(self._weight_tensors.keys())
 
