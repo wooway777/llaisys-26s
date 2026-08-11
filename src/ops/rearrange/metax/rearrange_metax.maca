@@ -1,0 +1,13 @@
+#include "rearrange_metax.hpp"
+#include <mc_runtime.h>
+#include "../../../utils.hpp"
+
+namespace llaisys::ops::metax {
+
+void rearrange(std::byte *out, const std::byte *in, size_t numel, size_t elem_size) {
+    if (numel == 0 || out == nullptr || in == nullptr) return;
+    size_t bytes = numel * elem_size;
+    mcMemcpy(out, in, bytes, mcMemcpyDeviceToDevice);
+}
+
+} // namespace llaisys::ops::metax

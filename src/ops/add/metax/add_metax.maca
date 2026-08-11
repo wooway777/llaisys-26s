@@ -1,0 +1,52 @@
+#include "add_metax.hpp"
+#include "../../../utils.hpp"
+
+#include <mc_runtime.h>
+#include <maca_fp16.h>
+#include <maca_bfloat16.h>
+#include <cstdint>
+
+template <typename T>
+__global__ void add_kernel(T *c, const T *a, const T *b, size_t numel) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < numel) {
+        c[idx] = a[idx] + b[idx];
+    }
+}
+
+namespace llaisys::ops::metax {
+
+void add(std::byte *c, const std::byte *a, const std::byte *b, llaisysDataType_t type, size_t numel) {
+    if (numel == 0) return;
+
+    const int block = 256;
+    const int grid = (numel + block - 1) / block;
+
+    switch (type) {
+        case LLAISYS_DTYPE_F32: {
+            float *c_f = reinterpret_cast<float*>(c);
+            const float *a_f = reinterpret_cast<const float*>(a);
+            const float *b_f = reinterpret_cast<const float*>(b);
+            add_kernel<<<grid, block>>>(c_f, a_f, b_f, numel);
+            break;
+        }
+        case LLAISYS_DTYPE_F16: {
+            __half *c_h = reinterpret_cast<__half*>(c);
+            const __half *a_h = reinterpret_cast<const __half*>(a);
+            const __half *b_h = reinterpret_cast<const __half*>(b);
+            add_kernel<<<grid, block>>>(c_h, a_h, b_h, numel);
+            break;
+        }
+        case LLAISYS_DTYPE_BF16: {
+            maca_bfloat16 *c_bf = reinterpret_cast<maca_bfloat16*>(c);
+            const maca_bfloat16 *a_bf = reinterpret_cast<const maca_bfloat16*>(a);
+            const maca_bfloat16 *b_bf = reinterpret_cast<const maca_bfloat16*>(b);
+            add_kernel<<<grid, block>>>(c_bf, a_bf, b_bf, numel);
+            break;
+        }
+        default:
+            EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+
+} // namespace llaisys::ops::metax
