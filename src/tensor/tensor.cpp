@@ -184,6 +184,14 @@ bool Tensor::isContiguous() const {
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
+    CHECK_ARGUMENT(order.size() == ndim(), "Permute: order size must match tensor dimensions.");
+    std::vector<bool> seen(ndim(), false);
+    for (const auto dim : order) {
+        CHECK_ARGUMENT(dim < ndim(), "Permute: dimension is out of range.");
+        CHECK_ARGUMENT(!seen[dim], "Permute: dimensions must not be repeated.");
+        seen[dim] = true;
+    }
+
     TensorMeta meta = _meta;
     std::vector<size_t> shape(_meta.shape.size());
     std::vector<ptrdiff_t> strides(_meta.strides.size());
@@ -213,6 +221,9 @@ std::vector<ptrdiff_t> try_reshape(
     for (size_t i = 0; i < old_shape.size(); i++)
         if (old_shape[i] != 1)
             reduced.push_back(std::make_pair(old_shape[i], old_strides[i]));
+    if (reduced.empty())
+        return std::vector<ptrdiff_t>(new_shape.size(), 1);
+
     size_t current_chunk_numel = reduced[reduced.size() - 1].first;
     ptrdiff_t current_chunk_stride = reduced[reduced.size() - 1].second;
     for (ptrdiff_t i = static_cast<ptrdiff_t>(reduced.size()) - 2; i >= 0; i--) {
@@ -259,6 +270,10 @@ tensor_t Tensor::view(const std::vector<size_t> &shape) const {
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
+    CHECK_ARGUMENT(dim < ndim(), "Slice: dimension is out of range.");
+    CHECK_ARGUMENT(start <= end, "Slice: start must not exceed end.");
+    CHECK_ARGUMENT(end <= shape()[dim], "Slice: end is out of range.");
+
     TensorMeta meta = _meta;
     meta.shape[dim] = end - start;
     size_t offset = _offset + start * (size_t)strides()[dim] * elementSize();
