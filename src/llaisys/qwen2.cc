@@ -4,13 +4,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
+#include "../core/llaisys_core.hpp"
 #include "../ops/add/op.hpp"
+#include "../ops/argmax/op.hpp"
 #include "../ops/embedding/op.hpp"
 #include "../ops/linear/op.hpp"
 #include "../ops/rms_norm/op.hpp"
@@ -103,26 +104,35 @@ static void create_weights(LlaisysQwen2Model *model) {
     }
 }
 
-static void ensure_cpu_model(const LlaisysQwen2Model *model) {
-    if (model->device_type != LLAISYS_DEVICE_CPU) {
-        throw std::runtime_error("Qwen2 backend currently supports CPU only.");
+static void ensure_supported_model(const LlaisysQwen2Model *model) {
+    if (model->device_type != LLAISYS_DEVICE_CPU && model->device_type != LLAISYS_DEVICE_NVIDIA && model->device_type != LLAISYS_DEVICE_MACA) {
+        throw std::runtime_error("Qwen2 backend currently supports CPU and NVIDIA devices.");
     }
 }
 
-static void copy_prefix(llaisys::tensor_t dst, llaisys::tensor_t src, size_t rows) {
+static void device_memcpy(LlaisysQwen2Model *model,
+                          void *dst,
+                          const void *src,
+                          size_t bytes,
+                          llaisysMemcpyKind_t kind) {
+    llaisys::core::context().setDevice(model->device_type, model->device_id);
+    llaisys::core::context().runtime().api()->memcpy_sync(dst, src, bytes, kind);
+}
+
+static void copy_prefix(LlaisysQwen2Model *model, llaisys::tensor_t dst, llaisys::tensor_t src, size_t rows) {
     if (rows == 0) {
         return;
     }
     const size_t row_elems = src->shape()[1] * src->shape()[2];
     const size_t bytes = rows * row_elems * src->elementSize();
-    std::memcpy(dst->data(), src->data(), bytes);
+    device_memcpy(model, dst->data(), src->data(), bytes, LLAISYS_MEMCPY_D2D);
 }
 
-static void copy_to_cache(llaisys::tensor_t cache, size_t row_start, llaisys::tensor_t src) {
+static void copy_to_cache(LlaisysQwen2Model *model, llaisys::tensor_t cache, size_t row_start, llaisys::tensor_t src) {
     const size_t rows = src->shape()[0];
     const size_t row_elems = src->shape()[1] * src->shape()[2];
     const size_t row_bytes = row_elems * src->elementSize();
-    std::memcpy(cache->data() + row_start * row_bytes, src->data(), rows * row_bytes);
+    device_memcpy(model, cache->data() + row_start * row_bytes, src->data(), rows * row_bytes, LLAISYS_MEMCPY_D2D);
 }
 
 static void ensure_cache_capacity(LlaisysQwen2Model *model, size_t needed_tokens) {
@@ -147,8 +157,8 @@ static void ensure_cache_capacity(LlaisysQwen2Model *model, size_t needed_tokens
         auto new_k = create_tensor(model, cache_shape);
         auto new_v = create_tensor(model, cache_shape);
         if (model->k_cache[layer]) {
-            copy_prefix(new_k, model->k_cache[layer], model->cached_tokens);
-            copy_prefix(new_v, model->v_cache[layer], model->cached_tokens);
+            copy_prefix(model, new_k, model->k_cache[layer], model->cached_tokens);
+            copy_prefix(model, new_v, model->v_cache[layer], model->cached_tokens);
         }
         model->k_cache[layer] = new_k;
         model->v_cache[layer] = new_v;
@@ -172,32 +182,18 @@ static llaisys::tensor_t make_position_tensor(LlaisysQwen2Model *model, size_t s
     return pos_ids;
 }
 
-template <typename T>
-static int64_t argmax_typed(const std::byte *data, size_t numel) {
-    const auto *vals = reinterpret_cast<const T *>(data);
-    int64_t best_idx = 0;
-    float best_val = -std::numeric_limits<float>::infinity();
-    for (size_t i = 0; i < numel; ++i) {
-        const float val = llaisys::utils::cast<float>(vals[i]);
-        if (val > best_val) {
-            best_val = val;
-            best_idx = static_cast<int64_t>(i);
-        }
-    }
-    return best_idx;
+static int64_t read_i64_scalar(LlaisysQwen2Model *model, llaisys::tensor_t tensor) {
+    int64_t host = 0;
+    llaisysMemcpyKind_t kind = tensor->deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_D2H;
+    device_memcpy(model, &host, tensor->data(), sizeof(int64_t), kind);
+    return host;
 }
 
-static int64_t argmax_logits(llaisys::tensor_t logits) {
-    switch (logits->dtype()) {
-    case LLAISYS_DTYPE_F32:
-        return argmax_typed<float>(logits->data(), logits->numel());
-    case LLAISYS_DTYPE_BF16:
-        return argmax_typed<llaisys::bf16_t>(logits->data(), logits->numel());
-    case LLAISYS_DTYPE_F16:
-        return argmax_typed<llaisys::fp16_t>(logits->data(), logits->numel());
-    default:
-        throw std::runtime_error("Qwen2 logits dtype is unsupported.");
-    }
+static int64_t argmax_logits(LlaisysQwen2Model *model, llaisys::tensor_t logits) {
+    auto max_idx = create_i64_tensor(model, {1});
+    auto max_val = create_tensor(model, {1});
+    llaisys::ops::argmax(max_idx, max_val, logits);
+    return read_i64_scalar(model, max_idx);
 }
 
 static llaisys::tensor_t transformer_block(LlaisysQwen2Model *model,
@@ -230,8 +226,8 @@ static llaisys::tensor_t transformer_block(LlaisysQwen2Model *model,
     llaisys::ops::rope(q_rope, q_view, pos_ids, meta.theta);
     llaisys::ops::rope(k_rope, k_view, pos_ids, meta.theta);
 
-    copy_to_cache(model->k_cache[layer], cache_start, k_rope);
-    copy_to_cache(model->v_cache[layer], cache_start, v_view);
+    copy_to_cache(model, model->k_cache[layer], cache_start, k_rope);
+    copy_to_cache(model, model->v_cache[layer], cache_start, v_view);
 
     const size_t kvlen = cache_start + qlen;
     auto k_all = model->k_cache[layer]->slice(0, 0, kvlen);
@@ -264,7 +260,7 @@ static llaisys::tensor_t transformer_block(LlaisysQwen2Model *model,
 }
 
 static int64_t infer_next_token(LlaisysQwen2Model *model, int64_t *token_ids, size_t ntoken) {
-    ensure_cpu_model(model);
+    ensure_supported_model(model);
     if (ntoken == 0) {
         throw std::runtime_error("Qwen2 infer needs at least one token.");
     }
@@ -292,7 +288,7 @@ static int64_t infer_next_token(LlaisysQwen2Model *model, int64_t *token_ids, si
     auto last_hidden = final_norm->slice(0, ntoken - 1, ntoken);
     auto logits = create_tensor(model, {1, model->meta.voc});
     llaisys::ops::linear(logits, last_hidden, model->weights.out_embed->tensor, nullptr);
-    return argmax_logits(logits);
+    return argmax_logits(model, logits);
 }
 
 __C {

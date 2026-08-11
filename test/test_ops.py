@@ -26,7 +26,7 @@ def run_test(script_path: Path, device: str, profile: bool):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia"], type=str)
+    parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "maca"], type=str)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
 

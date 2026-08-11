@@ -4,6 +4,12 @@
 #include "../../utils.hpp"
 
 #include "cpu/rope_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/rope_nvidia.cuh"
+#endif
+#ifdef ENABLE_MACA_API
+#include "maca/rope_maca.cuh"
+#endif
 
 namespace llaisys::ops {
 void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
@@ -42,8 +48,11 @@ void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
                          seq_len, num_heads, head_dim, theta);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::rope(out->data(), in->data(), pos_ids->data(), out->dtype(), seq_len, num_heads, head_dim, theta);
+#endif
+#ifdef ENABLE_MACA_API
+    case LLAISYS_DEVICE_MACA:
+        return maca::rope(out->data(), in->data(), pos_ids->data(), out->dtype(), seq_len, num_heads, head_dim, theta);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

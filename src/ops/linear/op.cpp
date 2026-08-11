@@ -2,6 +2,12 @@
 #include "../../core/llaisys_core.hpp"
 #include "../../utils.hpp"
 #include "cpu/linear_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/linear_nvidia.cuh"
+#endif
+#ifdef ENABLE_MACA_API
+#include "maca/linear_maca.cuh"
+#endif
 
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
@@ -31,8 +37,11 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
           in->shape()[1]);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::linear(out->data(), in->data(), weight->data(), bias_data, out->dtype(), in->shape()[0], weight->shape()[0], in->shape()[1]);
+#endif
+#ifdef ENABLE_MACA_API
+    case LLAISYS_DEVICE_MACA:
+        return maca::linear(out->data(), in->data(), weight->data(), bias_data, out->dtype(), in->shape()[0], weight->shape()[0], in->shape()[1]);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;
