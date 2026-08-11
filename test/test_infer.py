@@ -26,9 +26,9 @@ def load_hf_model(model_path=None, device_name="cpu"):
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         torch_dtype=torch.bfloat16,
-        device_map=torch_device(device_name),
         trust_remote_code=True,
     )
+    model = model.to(torch_device(device_name))
 
     return tokenizer, model, model_path
 

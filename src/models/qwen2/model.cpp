@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <vector>
 
 namespace llaisys::models {
@@ -28,7 +27,9 @@ Qwen2Model::Qwen2Model(
     CHECK_ARGUMENT(device_ids != nullptr, "Qwen2 device_ids must not be null.");
     CHECK_ARGUMENT(ndevice > 0, "Qwen2 requires at least one device.");
     CHECK_ARGUMENT(
-        device == LLAISYS_DEVICE_CPU || device == LLAISYS_DEVICE_NVIDIA,
+        device == LLAISYS_DEVICE_CPU
+            || device == LLAISYS_DEVICE_NVIDIA
+            || device == LLAISYS_DEVICE_METAX,
         "Unsupported Qwen2 device type.");
     CHECK_ARGUMENT(
         meta.dtype == LLAISYS_DTYPE_F32
@@ -160,8 +161,20 @@ void Qwen2Model::ensureCacheCapacity(size_t required_capacity) {
             layer_device);
 
         if (_cache_length > 0) {
-            std::memcpy(new_k->data(), _k_cache[layer]->data(), bytes_to_copy);
-            std::memcpy(new_v->data(), _v_cache[layer]->data(), bytes_to_copy);
+            core::context().setDevice(_device, layer_device);
+            const auto copy_kind = _device == LLAISYS_DEVICE_CPU
+                ? LLAISYS_MEMCPY_H2H
+                : LLAISYS_MEMCPY_D2D;
+            core::context().runtime().api()->memcpy_sync(
+                new_k->data(),
+                _k_cache[layer]->data(),
+                bytes_to_copy,
+                copy_kind);
+            core::context().runtime().api()->memcpy_sync(
+                new_v->data(),
+                _v_cache[layer]->data(),
+                bytes_to_copy,
+                copy_kind);
         }
 
         new_k_cache.emplace_back(std::move(new_k));
@@ -177,11 +190,13 @@ int64_t Qwen2Model::infer(const int64_t *token_ids, size_t ntoken) {
     CHECK_ARGUMENT(token_ids != nullptr, "Qwen2 token_ids must not be null.");
     CHECK_ARGUMENT(ntoken > 0, "Qwen2 infer requires at least one token.");
     CHECK_ARGUMENT(
-        _device == LLAISYS_DEVICE_CPU,
-        "Qwen2 CPU forward currently supports CPU device only.");
+        _device == LLAISYS_DEVICE_CPU
+            || _device == LLAISYS_DEVICE_NVIDIA
+            || _device == LLAISYS_DEVICE_METAX,
+        "Unsupported Qwen2 forward device.");
     CHECK_ARGUMENT(
         _device_ids.size() == 1,
-        "Qwen2 CPU forward currently supports one device only.");
+        "Qwen2 forward currently supports one device only.");
 
     const size_t total_length = _cache_length + ntoken;
     ensureCacheCapacity(total_length);
@@ -260,14 +275,20 @@ int64_t Qwen2Model::infer(const int64_t *token_ids, size_t ntoken) {
             _cache_length * kv_size * element_size;
         const size_t current_cache_bytes =
             ntoken * kv_size * element_size;
-        std::memcpy(
+        core::context().setDevice(_device, device_id);
+        const auto cache_copy_kind = _device == LLAISYS_DEVICE_CPU
+            ? LLAISYS_MEMCPY_H2H
+            : LLAISYS_MEMCPY_D2D;
+        core::context().runtime().api()->memcpy_sync(
             _k_cache[layer]->data() + cache_byte_offset,
             rotated_k->data(),
-            current_cache_bytes);
-        std::memcpy(
+            current_cache_bytes,
+            cache_copy_kind);
+        core::context().runtime().api()->memcpy_sync(
             _v_cache[layer]->data() + cache_byte_offset,
             v->data(),
-            current_cache_bytes);
+            current_cache_bytes,
+            cache_copy_kind);
 
         auto cached_k = _k_cache[layer]->slice(0, 0, total_length);
         auto cached_v = _v_cache[layer]->slice(0, 0, total_length);
@@ -350,7 +371,18 @@ int64_t Qwen2Model::infer(const int64_t *token_ids, size_t ntoken) {
         {1}, _meta.dtype, _device, device_id);
     ops::argmax(next_token, max_value, logits->view({_meta.voc}));
 
-    return *reinterpret_cast<const int64_t *>(next_token->data());
+    if (_device == LLAISYS_DEVICE_CPU) {
+        return *reinterpret_cast<const int64_t *>(next_token->data());
+    }
+
+    int64_t host_next_token = 0;
+    core::context().setDevice(_device, device_id);
+    core::context().runtime().api()->memcpy_sync(
+        &host_next_token,
+        next_token->data(),
+        sizeof(host_next_token),
+        LLAISYS_MEMCPY_D2H);
+    return host_next_token;
 }
 
 } // namespace llaisys::models
