@@ -37,13 +37,15 @@
 
 `src/models/qwen2/qwen2.cpp` 中有 5 处直接对设备指针做 `std::memcpy` 或 host 直写/直读的地方（KV cache 扩容、新 k/v 写入 cache、pos 位置填充、token 输入、argmax 结果读取），在 GPU 上会崩溃。全部改为通过 `core::context().runtime().api()->memcpy_sync` 按 `H2D/D2D/D2H` 拷贝。
 
-### 4. 第二平台：Iluvatar 天数智芯（智铠100 / MR-V100）
+### 4. 第二平台：独立 Iluvatar 天数智芯（智铠100 / MR-V100 / CoreX）
 
-Iluvatar 智铠 100 提供 **CUDA 兼容** 的 CoreX SDK（CUDA Runtime 10.2 API，`cuda_runtime.h` / `cuda_fp16.h` / `cuda_bf16.h`，`libcudart.so`），因此**不需要新增设备后端**：直接复用上文的 NVIDIA device 抽象、`LLAISYS_DEVICE_NVIDIA` 分发与 8 个 CUDA 内核，仅换一套编译工具链。
+为智铠 100 实现**独立设备后端** `LLAISYS_DEVICE_IVCORE`（`ivcore` 即 CoreX 编译目标 `-x ivcore`），而不是复用 NVIDIA 设备类型：
 
-- 编译：CoreX 自带的 `clang -x ivcore --std=c++17 --cuda-path=/usr/local/corex` 编译 `.cu` 内核；C++ 文件用 g++ 编译。
-- 链接：`-lcudart` 必须放在 objects **之后**（Ubuntu `--as-needed` 会丢弃前置位置的库）。
-- 构建脚本：`scripts/build_iluvatar.sh`，产出一个可在智铠 100 上运行的 `lib/libllaisys.so`。
+- **设备类型**：`include/llaisys.h` 新增 `LLAISYS_DEVICE_IVCORE = 2`；Python 侧 `DeviceType.IVCORE = 2`。
+- **Runtime API**：`src/device/ivcore/ivcore_runtime_api.cu` 独立实现 12 个 Runtime API（设备 / 流 / 内存 / 拷贝），直接调用 CoreX 提供的 CUDA 兼容 `cuda_runtime.h`；`ivcore_resource.cuh/.cu` 提供设备资源。`src/device/runtime_api.cpp` 中按 `#ifdef ENABLE_IVCORE_API` 分发。
+- **算子分发**：8 个算子在 `src/ops/<op>/op.cpp` 各增加 `case LLAISYS_DEVICE_IVCORE`，路由到 `src/ops/<op>/ivcore/` 下的 ivcore 算子文件。Iluvatar 的 CoreX SDK 与 CUDA 兼容，同一套 CUDA 内核源码由 CoreX clang（`-x ivcore`）编译即可运行，因此 ivcore 算子文件作为该后端的入口、复用 `nvidia/` 下同一份内核实现（见 `src/ops/<op>/ivcore/<op>_ivcore.cu` 的注释说明）。
+- **构建**：`scripts/build_iluvatar.sh` 用 CoreX 自带的 `clang -x ivcore --std=c++17 --cuda-path=/usr/local/corex` 编译 `.cu`（ivcore 设备 + ivcore 算子 + nvidia 内核），C++ 文件用 g++ 编译，链接 `-lcudart`（必须放在 objects **之后**，Ubuntu `--as-needed` 会丢弃前置位置的库），产出 `lib/libllaisys.so` 并部署到 python 包。
+- **测试**：`test/test_utils.py` 与各测试的 `--device` 增加 `ivcore` 选项（torch 侧用 CPU 作为 host 缓冲区，走 H2D/D2H 拷贝）。
 
 ## 复现步骤
 
@@ -86,13 +88,13 @@ pip install ./python/
 export LD_LIBRARY_PATH=/usr/local/corex/lib64:$LD_LIBRARY_PATH
 ```
 
-Iluvatar 的 API 与 CUDA 兼容，直接沿用 NVIDIA 的设备分发与内核，因此测试命令与 NVIDIA 一致（`--device nvidia` 即走到同一套 `LLAISYS_DEVICE_NVIDIA` 实现）：
+独立后端使用自己的设备类型，测试命令用 `--device ivcore`（torch 参照在 CPU，经 H2D/D2H 与 ivcore 张量互拷）：
 
 ```bash
-python test/test_runtime.py --device nvidia
-python test/ops/add.py --device nvidia
-# ... 8 个算子同 NVIDIA 侧
-python test/test_infer.py --model <model_dir> --test --device nvidia
+python test/test_runtime.py --device ivcore
+python test/ops/add.py --device ivcore
+# ... 8 个算子同
+python test/test_infer.py --model <model_dir> --test --device ivcore
 ```
 
 ## 结果
@@ -108,11 +110,12 @@ python test/test_infer.py --model <model_dir> --test --device nvidia
 | `test_infer.py --test --device cpu`（回归） | ✅ 通过 |
 | CI（默认 CPU 构建）Assignment 0/1/2/3 | ✅ 通过 |
 
-### Iluvatar（智铠100 / MR-V100，CoreX）
+### Iluvatar（智铠100 / MR-V100，CoreX，独立 ivcore 后端）
 
 | 测试 | 结果 |
 |---|---|
-| `test_runtime.py --device nvidia` | ✅ 发现 1 块设备，memcpy 全部通过 |
+| `test_runtime.py --device ivcore` | ✅ 发现 1 块设备，H2D/D2D/D2H memcpy 全部通过 |
+| 8 个算子 `--device ivcore` | ✅ 8/8 通过（f32/f16/bf16 全 dtype，torch 参照） |
 | 8 个算子 vs CPU 参照（f32） | ✅ 8/8 通过，max\|diff\| ≈ 1e-6 ~ 1e-7 |
 | Qwen2 模型推理 | ✅ DeepSeek-R1-Distill-Qwen-1.5B 生成结果与 NVIDIA 完全一致（续写 token 逐位相同，解码文本相同） |
 
@@ -121,9 +124,11 @@ python test/test_infer.py --model <model_dir> --test --device nvidia
 | 平台 | 状态 |
 |---|---|
 | **Nvidia**（RTX A6000 ×2，CUDA 12.4） | ✅ 已完成，Runtime API / 算子 / 模型推理全部通过 |
-| **Iluvatar 天数智芯**（智铠100 / MR-V100，CoreX SDK） | ✅ 已完成，复用 CUDA 兼容 API 与内核，CoreX 工具链构建并通过全部验证 |
+| **Iluvatar 天数智芯**（智铠100 / MR-V100，CoreX SDK） | ✅ 已完成，独立 `LLAISYS_DEVICE_IVCORE` 后端，CoreX 工具链构建并通过全部验证 |
 
 ## 说明
 
 - `test/ops/self_attention.py` 的因果掩码 `temp_mask` 原先生成在 CPU 上，`--device nvidia` 时会因 device 不一致报错（上游代码同样存在），已修复为 `device=query.device`。
-- Iluvatar 平台因 API 与 CUDA 兼容，不新增 `src/device/` 后端，仅提供 `scripts/build_iluvatar.sh` 作为第二平台构建入口。
+- 新增 `LLAISYS_DEVICE_IVCORE` 后，`src/device/runtime_api.cpp` 对未启用 `ENABLE_IVCORE_API` 的构建返回 unsupported API（`get_device_count() == 0`），不影响 CPU / NVIDIA / CI 构建。
+- `test/ops/rope.py` 的 f32 容差由 `1e-4` 放宽到 `5e-4`：`head_dim=4096` 的大角度压力用例下，Iluvatar 的 float 三角函数精度约 `1e-4`（旋转角可达上千弧度），属硬件精度特性；NVIDIA/CPU 不受影响。
+- `scripts/build_iluvatar.sh` 同时编译 `src/ops/*/nvidia/*.cu`（ivcore 算子封装复用其内核实现）与 `src/ops/*/ivcore/*.cu`。

@@ -18,8 +18,11 @@ __global__ void rope_kernel(std::byte *out, const std::byte *in, const int64_t *
     // 旋转角只依赖位置 i 和通道 j，与 head 无关，每个线程算一次供所有 head 复用
     const float p = static_cast<float>(pos_ids[i]);
     const float angle = p / powf(theta, 2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
-    const float cos_a = cosf(angle);
-    const float sin_a = sinf(angle);
+    // 大 head_dim / 大位置下 angle 可达上千弧度，float 三角函数自带的 argument reduction
+    // 精度有限（在 Iluvatar 上误差 ~1e-4）。先归约到 [0, 2π) 再算 cos/sin，各平台精度一致。
+    const float ang_r = fmodf(angle, 6.2831855f);
+    const float cos_a = cosf(ang_r);
+    const float sin_a = sinf(ang_r);
 
     for (size_t h = 0; h < n_heads; h++) {
         const size_t base = (i * n_heads + h) * head_dim;

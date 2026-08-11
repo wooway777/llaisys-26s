@@ -7,6 +7,9 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/rms_norm_nvidia.hpp"
 #endif
+#ifdef ENABLE_IVCORE_API
+#include "ivcore/rms_norm_ivcore.hpp"
+#endif
 
 namespace llaisys::ops {
 void rms_norm(tensor_t out, tensor_t in, tensor_t weight, float eps) {
@@ -26,6 +29,11 @@ void rms_norm(tensor_t out, tensor_t in, tensor_t weight, float eps) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
         return nvidia::rms_norm(out->data(), in->data(), weight->data(), out->dtype(),
+                                in->shape()[0], in->shape()[1], eps);
+#endif
+#ifdef ENABLE_IVCORE_API
+    case LLAISYS_DEVICE_IVCORE:
+        return ivcore::rms_norm(out->data(), in->data(), weight->data(), out->dtype(),
                                 in->shape()[0], in->shape()[1], eps);
 #endif
     default:

@@ -6,7 +6,8 @@ from enum import IntEnum
 class DeviceType(IntEnum):
     CPU = 0
     NVIDIA = 1
-    COUNT = 2
+    IVCORE = 2  # Iluvatar 天数智芯（智铠100 / MR-V100，CoreX SDK）
+    COUNT = 3
 
 
 llaisysDeviceType_t = ctypes.c_int

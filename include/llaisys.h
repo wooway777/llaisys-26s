@@ -24,6 +24,8 @@ typedef enum {
     LLAISYS_DEVICE_CPU = 0,
     //// TODO: Add more device types here. Numbers need to be consecutive.
     LLAISYS_DEVICE_NVIDIA = 1,
+    // Iluvatar 天数智芯（智铠100 / MR-V100），CoreX SDK，编译目标 ivcore
+    LLAISYS_DEVICE_IVCORE = 2,
     LLAISYS_DEVICE_TYPE_COUNT
 } llaisysDeviceType_t;
 
