@@ -1,0 +1,8 @@
+#include "../add/nvidia/add_nvidia.cu"
+#include "../argmax/nvidia/argmax_nvidia.cu"
+#include "../embedding/nvidia/embedding_nvidia.cu"
+#include "../linear/nvidia/linear_nvidia.cu"
+#include "../rms_norm/nvidia/rms_norm_nvidia.cu"
+#include "../rope/nvidia/rope_nvidia.cu"
+#include "../self_attention/nvidia/self_attention_nvidia.cu"
+#include "../swiglu/nvidia/swiglu_nvidia.cu"

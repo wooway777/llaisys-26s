@@ -1,0 +1,2 @@
+#include "nvidia_runtime_api.cu"
+#include "nvidia_resource.cu"

@@ -6,6 +6,7 @@
 #include "../../utils.hpp"
 #include "llaisys/models/qwen2.h"
 #include "llaisys/ops.h"
+#include "llaisys/runtime.h"
 
 llaisysTensor_t embedding(int64_t *token_ids, size_t ntoken, llaisysTensor_t in_embed) {
     size_t in_embed_shape[2];
@@ -257,7 +258,14 @@ __C {
         llaisysTensor_t max_idx = tensorCreate(scalar_shape, 1, LLAISYS_DTYPE_I64, model->device_type, model->device_id);
         llaisysTensor_t max_val = tensorCreate(scalar_shape, 1, model->meta.dtype, model->device_type, model->device_id);
         llaisysArgmax(max_idx, max_val, logits);
-        int64_t token_id = *static_cast<int64_t *>(tensorGetData(max_idx));
+        int64_t token_id;
+        const llaisysMemcpyKind_t copy_kind =
+            model->device_type == LLAISYS_DEVICE_CPU
+                ? LLAISYS_MEMCPY_H2H
+                : LLAISYS_MEMCPY_D2H;
+        llaisysGetRuntimeAPI(model->device_type)
+            ->memcpy_sync(&token_id, tensorGetData(max_idx), sizeof(token_id),
+                          copy_kind);
 
         model->ntoken += ntoken;
         tensorDestroy(logits);
