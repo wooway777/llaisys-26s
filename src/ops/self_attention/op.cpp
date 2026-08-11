@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/self_attention_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "../nvidia/nvidia_ops.hpp"
+#endif
 #ifdef ENABLE_METAX_API
 #include "../metax/metax_ops.hpp"
 #endif
@@ -112,8 +115,10 @@ void self_attention(
     switch (attn_val->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::self_attention(
+            attn_val->data(), q->data(), k->data(), v->data(), q->dtype(),
+            q->shape()[0], k->shape()[0], q->shape()[1], k->shape()[1],
+            q->shape()[2], v->shape()[2], scale);
 #endif
 #ifdef ENABLE_METAX_API
     case LLAISYS_DEVICE_METAX:

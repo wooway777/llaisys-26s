@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/rms_norm_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "../nvidia/nvidia_ops.hpp"
+#endif
 #ifdef ENABLE_METAX_API
 #include "../metax/metax_ops.hpp"
 #endif
@@ -66,8 +69,9 @@ void rms_norm(
     switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::rms_norm(
+            out->data(), in->data(), weight->data(), out->dtype(),
+            in->shape()[0], in->shape()[1], eps);
 #endif
 #ifdef ENABLE_METAX_API
     case LLAISYS_DEVICE_METAX:

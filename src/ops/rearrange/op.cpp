@@ -5,6 +5,9 @@
 
 #include <cstring>
 
+#ifdef ENABLE_NVIDIA_API
+#include "../nvidia/nvidia_ops.hpp"
+#endif
 #ifdef ENABLE_METAX_API
 #include "../metax/metax_ops.hpp"
 #endif
@@ -24,6 +27,10 @@ void rearrange(tensor_t out, tensor_t in) {
 
     core::context().setDevice(out->deviceType(), out->deviceId());
     switch (out->deviceType()) {
+#ifdef ENABLE_NVIDIA_API
+    case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::rearrange(out->data(), in->data(), bytes);
+#endif
 #ifdef ENABLE_METAX_API
     case LLAISYS_DEVICE_METAX:
         return metax::rearrange(out->data(), in->data(), bytes);

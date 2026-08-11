@@ -1,0 +1,23 @@
+target("llaisys-device-nvidia")
+    set_kind("static")
+    add_rules("cuda")
+    set_values("cuda.rdc", false)
+    set_languages("cxx17")
+    add_cugencodes("native")
+    add_cuflags("-Xcompiler=-fPIC", {force = true})
+    add_files("../src/device/nvidia/nvidia_runtime_api.cu")
+
+    on_install(function (target) end)
+target_end()
+
+target("llaisys-ops-nvidia")
+    set_kind("static")
+    add_rules("cuda")
+    set_values("cuda.rdc", false)
+    set_languages("cxx17")
+    add_cugencodes("native")
+    add_cuflags("-Xcompiler=-fPIC", {force = true})
+    add_files("../src/ops/nvidia/*.cu")
+
+    on_install(function (target) end)
+target_end()

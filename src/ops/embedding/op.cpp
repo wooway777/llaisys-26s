@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/embedding_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "../nvidia/nvidia_ops.hpp"
+#endif
 #ifdef ENABLE_METAX_API
 #include "../metax/metax_ops.hpp"
 #endif
@@ -71,8 +74,9 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
     switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::embedding(
+            out->data(), index->data(), weight->data(), weight->dtype(),
+            index->shape()[0], weight->shape()[1]);
 #endif
 #ifdef ENABLE_METAX_API
     case LLAISYS_DEVICE_METAX:
