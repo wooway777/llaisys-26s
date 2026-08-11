@@ -3,7 +3,6 @@ import json
 from ctypes import byref, c_int, c_int64, c_size_t, c_void_p
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
-import tqdm
 from safetensors import safe_open
 
 from ..libllaisys import (
@@ -235,7 +234,7 @@ class Qwen2:
         output = list(tokens)
         pending = tokens
         try:
-            for _ in tqdm.tqdm(range(max_new_tokens), desc="Generating", unit="token"):
+            for _ in range(max_new_tokens):
                 token_buffer = (c_int64 * len(pending))(*pending)
                 token = int(
                     LIB_LLAISYS.llaisysQwen2ModelInfer(
