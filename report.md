@@ -4,7 +4,7 @@
 
 ### 1.cpu测试
 
-![](./ima/cpu.png)
+![cputest](./ima/cpu.png)
 
 ### 2.张量测试
 
@@ -65,3 +65,47 @@ Tensor: shape[ 3 4 3 ] strides[ 20 5 1 ] dtype=6
 
 Test passed!
 
+### 3.单个算子测试
+
+(llaisys-dev) li-berry@DESKTOP-I6GLG02:~/Learning_llm/llaisys-26s$  python test/ops/add.py
+Testing Ops.add on cpu
+   shape (2, 3) dtype <f32>
+   shape (2, 3) dtype <f16>
+   shape (2, 3) dtype <bf16>
+   shape (512, 4096) dtype <f32>
+   shape (512, 4096) dtype <f16>
+   shape (512, 4096) dtype <bf16>
+Test passed!
+
+(llaisys-dev) li-berry@DESKTOP-I6GLG02:~/Learning_llm/llaisys-26s$  python test/ops/argmax.py
+Testing Ops.argmax on cpu
+   shape (4,) dtype <f32>
+   shape (4,) dtype <f16>
+   shape (4,) dtype <bf16>
+   shape (4096,) dtype <f32>
+   shape (4096,) dtype <f16>
+   shape (4096,) dtype <bf16>
+Test passed!
+
+(llaisys-dev) li-berry@DESKTOP-I6GLG02:~/Learning_llm/llaisys-26s$ python test/ops/embedding.py
+Testing Ops.embedding on cpu
+   idx_shape (1,) embd_shape (2, 3) dtype <f32>
+   idx_shape (1,) embd_shape (2, 3) dtype <f16>
+   idx_shape (1,) embd_shape (2, 3) dtype <bf16>
+   idx_shape (50,) embd_shape (512, 4096) dtype <f32>
+   idx_shape (50,) embd_shape (512, 4096) dtype <f16>
+   idx_shape (50,) embd_shape (512, 4096) dtype <bf16>
+Test passed!
+
+(llaisys-dev) li-berry@DESKTOP-I6GLG02:~/Learning_llm/llaisys-26s$ python test/ops/linear.py
+Testing Ops.linear on cpu
+   out (2, 3), x (2, 4), w (3, 4), bias True, dtype <f32>
+   out (2, 3), x (2, 4), w (3, 4), bias True, dtype <f16>
+   out (2, 3), x (2, 4), w (3, 4), bias True, dtype <bf16>
+   out (512, 4096), x (512, 4096), w (4096, 4096), bias True, dtype <f32>
+   out (512, 4096), x (512, 4096), w (4096, 4096), bias True, dtype <f16>
+   out (512, 4096), x (512, 4096), w (4096, 4096), bias True, dtype <bf16>
+Test passed!
+
+![rms+rope](./ima/rms+rope.png)
+![seattention+swi.png](./ima/seattention+swi.png)
