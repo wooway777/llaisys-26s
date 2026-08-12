@@ -252,7 +252,10 @@ __C {
         llaisysTensor_t max_idx = qwen2_create_weight(LLAISYS_DTYPE_I64, device, device_id, 1);
         llaisysTensor_t max_val = qwen2_create_weight(dtype, device, device_id, 1);
         llaisysArgmax(max_idx, max_val, last_logits);
-        int64_t next_token = *(int64_t *)tensorGetData(max_idx);
+        // tensorGetData returns a device pointer on NVIDIA, so copy the
+        // result back to host memory instead of dereferencing it directly.
+        int64_t next_token;
+        tensorDump(max_idx, &next_token);
 
         model->kv_cache_size = int(ntoken);
 

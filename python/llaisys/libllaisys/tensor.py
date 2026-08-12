@@ -58,6 +58,10 @@ def load_tensor(lib):
     # Function: tensorLoad
     lib.tensorLoad.argtypes = [llaisysTensor_t, c_void_p]
     lib.tensorLoad.restype = None
+    
+    # Function: tensorDump
+    lib.tensorDump.argtypes = [llaisysTensor_t, c_void_p]
+    lib.tensorDump.restype = None
 
     # Function: tensorView(llaisysTensor_t tensor, size_t *shape);
     lib.tensorView.argtypes = [llaisysTensor_t, POINTER(c_size_t), c_size_t]

@@ -49,6 +49,10 @@ __C {
         llaisysTensor_t tensor,
         const void *data);
 
+    __export void tensorDump(
+        llaisysTensor_t tensor,
+        void *data);
+
     __export llaisysTensor_t tensorView(
         llaisysTensor_t tensor,
         size_t * shape,

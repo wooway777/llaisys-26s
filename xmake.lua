@@ -102,11 +102,19 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+        add_deps("llaisys-ops-nvidia")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")
     set_installdir(".")
+    -- libllaisys-device-nvidia.so is copied next to libllaisys.so in the python package
+    if has_config("nv-gpu") then
+        add_rpathdirs("$ORIGIN")
+    end
 
     
     after_install(function (target)
@@ -117,6 +125,10 @@ target("llaisys")
         end
         if is_plat("linux") then
             os.cp("lib/*.so", "python/llaisys/libllaisys/")
+        end
+        -- also copy cuda device shared libraries if built
+        if has_config("nv-gpu") and is_plat("linux") then
+            os.trycp("build/**/libllaisys-*-nvidia.so", "python/llaisys/libllaisys/")
         end
     end)
 target_end()

@@ -232,6 +232,19 @@ void Tensor::load(const void *src_) {
     }
 }
 
+void Tensor::dump(void *dst_) const {
+    auto device_type = this->deviceType();
+    if (device_type == LLAISYS_DEVICE_CPU) {
+        std::memcpy(dst_, this->data(), this->numel() * this->elementSize());
+    } else if (device_type == LLAISYS_DEVICE_NVIDIA) {
+        core::context().runtime().api()->memcpy_sync(
+            dst_,
+            this->data(),
+            this->numel() * this->elementSize(),
+            LLAISYS_MEMCPY_D2H);
+    }
+}
+
 // 递归遍历 shape 的所有逻辑索引：dst 连续写入，src 按 strides 取值
 void gather_contiguous(std::byte *dst,
                        const std::byte *src,

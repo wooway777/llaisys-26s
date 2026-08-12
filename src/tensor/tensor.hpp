@@ -51,6 +51,9 @@ public:
     // Load data from host memory
     void load(const void *src);
 
+    // Dump data to host memory
+    void dump(void *dst) const;
+
     // Challenging features
     tensor_t contiguous() const;
     tensor_t reshape(const std::vector<size_t> &shape) const;

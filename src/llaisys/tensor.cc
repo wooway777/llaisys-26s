@@ -71,6 +71,12 @@ __C {
         tensor->tensor->load(data);
     }
 
+    void tensorDump(
+        llaisysTensor_t tensor,
+        void *data) {
+        tensor->tensor->dump(data);
+    }
+
     llaisysTensor_t tensorView(
         llaisysTensor_t tensor,
         size_t * shape,
