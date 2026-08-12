@@ -186,7 +186,10 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
 
     for (size_t l = 0; l < m.nlayer; l++) {
         // ---- 注意力子块 ----
-        residual->load(hidden->data());
+        // residual <- hidden：GPU 模式下两者都在显存，必须按 D2D 拷贝。
+        //   load 的语义是 Host→Self，会把 hidden->data() 当 Host 指针读 → SIGSEGV，
+        //   所以这里用 copyFrom，由双方设备类型自动选方向。
+        residual->copyFrom(*hidden);
         ops::rms_norm(h, hidden, _attn_norm_w[l], eps);
 
         auto q = createTensor({ntoken, nh * dh}, dt);
@@ -202,9 +205,10 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
         ops::rope(q3, q3, pos_t, theta);
         ops::rope(k3, k3, pos_t, theta);
 
-        // 写 KV cache（slice 出的视图 offset 正确，load 即写入对应位置）
-        _k_cache[l]->slice(0, _cur_len, _cur_len + ntoken)->load(k3->data());
-        _v_cache[l]->slice(0, _cur_len, _cur_len + ntoken)->load(v3->data());
+        // 写 KV cache（slice 出的视图 offset 正确，copyFrom 即写入对应位置）
+        //   k3/v3 与 cache 同在 GPU → copyFrom 走 D2D。
+        _k_cache[l]->slice(0, _cur_len, _cur_len + ntoken)->copyFrom(*k3);
+        _v_cache[l]->slice(0, _cur_len, _cur_len + ntoken)->copyFrom(*v3);
 
         auto k_cached = _k_cache[l]->slice(0, 0, _cur_len + ntoken);
         auto v_cached = _v_cache[l]->slice(0, 0, _cur_len + ntoken);
@@ -217,7 +221,7 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
         ops::add(hidden, residual, o);
 
         // ---- MLP 子块 ----
-        residual->load(hidden->data());
+        residual->copyFrom(*hidden);
         ops::rms_norm(h, hidden, _mlp_norm_w[l], eps);
 
         auto gate = createTensor({ntoken, di}, dt);
@@ -248,11 +252,15 @@ int64_t Qwen2::argmaxLogits(const tensor_t &logits) const {
     auto last = logits->slice(0, logits->shape()[0] - 1, logits->shape()[0]);
     auto vals = last->view({voc});
 
+    // argmax 输出 max_idx 与 vals 同设备：vals 在 GPU 时 max_idx 也在 GPU。
+    // 不能直接 *reinterpret_cast(max_idx->data()) —— 那是 GPU 显存地址，
+    // CPU 解引用立即 SIGSEGV。用 to(LLAISYS_DEVICE_CPU) 触发 D2H 拷贝拉回 Host 再读。
     auto max_idx = createTensor({1}, LLAISYS_DTYPE_I64);
     auto max_val = createTensor({1}, _meta.dtype);
     ops::argmax(max_idx, max_val, vals);
 
-    return *reinterpret_cast<const int64_t *>(max_idx->data());
+    auto idx_host = max_idx->to(LLAISYS_DEVICE_CPU);
+    return *reinterpret_cast<const int64_t *>(idx_host->data());
 }
 
 tensor_t Qwen2::createTensor(const std::vector<size_t> &shape, llaisysDataType_t dtype) const {

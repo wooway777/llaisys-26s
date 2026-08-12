@@ -303,6 +303,60 @@ void Tensor::load(const void *src_) {
     );
 }
 
+void Tensor::copyFrom(const Tensor &src) {
+    // 形状与 dtype 必须一致（不要求 strides 完全相同，但要求双方都 contiguous，
+    //   这样按字节一次性 memcpy 等价于按元素拷贝；非连续场景目前不支持，留给将来 contiguous() 实现后处理）
+    ASSERT(src.dtype() == this->dtype(), "copyFrom: dtype mismatch.");
+    ASSERT(src.shape() == this->shape(), "copyFrom: shape mismatch.");
+    ASSERT(src.isContiguous() && this->isContiguous(),
+           "copyFrom: both tensors must be contiguous (non-contiguous copy not supported yet).");
+
+    // 按 src/dst 双方设备类型选 memcpy 方向。
+    //   - 同为 CPU：H2H；同为 GPU（含同卡/跨卡）：D2D
+    //   - CPU->GPU：H2D；GPU->CPU：D2H
+    const bool src_cpu = (src.deviceType() == LLAISYS_DEVICE_CPU);
+    const bool dst_cpu = (this->deviceType() == LLAISYS_DEVICE_CPU);
+
+    llaisysMemcpyKind_t kind;
+    // 负责执行 memcpy 的设备 Runtime。
+    //   关键不变量：只要 src/dst 中有任意一个是 GPU 张量，就必须由 GPU Runtime 执行 memcpy，
+    //   因为 CPU Runtime 的 memcpy_sync 底层是 std::memcpy，直接读 GPU 显存地址会 SIGSEGV。
+    //   - D2H：必须由 src(GPU) 的 Runtime 执行（cudaMemcpy 知道如何从 Device 读到 Host）
+    //   - H2D / D2D：由 dst(GPU) 的 Runtime 执行
+    //   - H2H：CPU Runtime 即可
+    llaisysDeviceType_t exec_dev;
+    int exec_dev_id;
+    if (src_cpu && dst_cpu) {
+        kind = LLAISYS_MEMCPY_H2H;
+        exec_dev = LLAISYS_DEVICE_CPU;
+        exec_dev_id = 0;
+    } else if (src_cpu && !dst_cpu) {
+        kind = LLAISYS_MEMCPY_H2D;
+        exec_dev = this->deviceType();
+        exec_dev_id = this->deviceId();
+    } else if (!src_cpu && dst_cpu) {
+        kind = LLAISYS_MEMCPY_D2H;
+        exec_dev = src.deviceType();
+        exec_dev_id = src.deviceId();
+    } else {
+        kind = LLAISYS_MEMCPY_D2D;
+        exec_dev = this->deviceType();
+        exec_dev_id = this->deviceId();
+    }
+
+    // 切到负责执行拷贝的设备 Runtime，再调它的 memcpy_sync。
+    //   src.data()/this->data() 都已经把 _offset（字节偏移）算进去，slice 视图也能正确拷贝。
+    core::context().setDevice(exec_dev, exec_dev_id);
+    auto api = core::context().runtime().api();
+
+    api->memcpy_sync(
+        this->data(),
+        src.data(),
+        numel() * elementSize(),
+        kind
+    );
+}
+
 tensor_t Tensor::contiguous() const {
     TO_BE_IMPLEMENTED();
     return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
@@ -314,8 +368,16 @@ tensor_t Tensor::reshape(const std::vector<size_t> &shape) const {
 }
 
 tensor_t Tensor::to(llaisysDeviceType_t device_type, int device) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    // device = -1：未指定具体卡号，沿用 src 的 deviceId（CPU 设备下忽略）
+    //   这样 max_idx->to(LLAISYS_DEVICE_CPU) 不用关心原 max_idx 在哪张卡。
+    int dst_device = (device < 0) ? this->deviceId() : device;
+
+    // 在目标设备上建一个同 shape/dtype 的新张量，再用 copyFrom 把数据搬过去。
+    //   copyFrom 内部会按 src/dst 设备组合选 H2H/H2D/D2H/D2D，所以 to 不需要自己判断方向。
+    //   注意：to 调用 copyFrom 时 this 是 src，新张量是 dst —— 别把方向写反。
+    tensor_t dst = Tensor::create(this->shape(), this->dtype(), device_type, dst_device);
+    dst->copyFrom(*this);
+    return dst;
 }
 
 } // namespace llaisys

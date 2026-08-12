@@ -65,6 +65,17 @@ public:
     // Load data from host memory
     void load(const void *src);
 
+    // Tensor 间拷贝：把 src 的内容拷到 this。
+    //   与 load 的区别：load 的 src 是裸 Host 指针（语义 Host→Self），
+    //   copyFrom 的 src 是另一个 Tensor，方向由双方设备类型共同决定：
+    //     CPU  -> CPU  : H2H
+    //     CPU  -> GPU  : H2D
+    //     GPU  -> CPU  : D2H  （argmaxLogits 把 GPU 上的 max_idx 拉回 Host 读取）
+    //     GPU  -> GPU  : D2D  （forward 里 residual<-hidden、KV cache<-k3）
+    //   要求 src 与 this 形状/dtype 一致；slice/view 产生的非连续张量要求
+    //   逻辑上连续且字节布局相容（当前实现按 contiguous 处理，按字节一次性拷贝）。
+    void copyFrom(const Tensor &src);
+
     // Challenging features — 涉及数据搬运
     // contiguous: 非连续张量重排为连续（当前为桩代码）
     // reshape: 可能触发数据复制的形状变更
