@@ -254,13 +254,6 @@ tensor_t Tensor::view(const std::vector<size_t> &shape) const {
     return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
 }
 
-    TensorMeta new_meta;
-    new_meta.dtype = _meta.dtype;
-    new_meta.shape = shape;
-    new_meta.strides = new_strides;
-    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
-}
-
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
     size_t ndim_ = ndim();
     CHECK_ARGUMENT(dim < ndim_, "slice: dim out of range.");

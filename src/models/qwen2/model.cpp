@@ -1,8 +1,12 @@
 #include "model.hpp"
 
+#include <cmath>
+
 #include "../../core/llaisys_core.hpp"
+#include "../../llaisys/llaisys_tensor.hpp"
 #include "../../utils.hpp"
 
+#include "../../ops/add/op.hpp"
 #include "../../ops/argmax/op.hpp"
 #include "../../ops/embedding/op.hpp"
 #include "../../ops/linear/op.hpp"
@@ -51,32 +55,32 @@ LlaisysQwen2Weights *Qwen2Model::weights() {
     w->out_embed = new LlaisysTensor{out_embed};
     w->out_norm_w = new LlaisysTensor{out_norm_w};
 
-    w->attn_norm_w = new LlaisysTensor[meta.nlayer];
-    w->attn_q_w = new LlaisysTensor[meta.nlayer];
-    w->attn_q_b = new LlaisysTensor[meta.nlayer];
-    w->attn_k_w = new LlaisysTensor[meta.nlayer];
-    w->attn_k_b = new LlaisysTensor[meta.nlayer];
-    w->attn_v_w = new LlaisysTensor[meta.nlayer];
-    w->attn_v_b = new LlaisysTensor[meta.nlayer];
-    w->attn_o_w = new LlaisysTensor[meta.nlayer];
-    w->mlp_norm_w = new LlaisysTensor[meta.nlayer];
-    w->mlp_gate_w = new LlaisysTensor[meta.nlayer];
-    w->mlp_up_w = new LlaisysTensor[meta.nlayer];
-    w->mlp_down_w = new LlaisysTensor[meta.nlayer];
+    w->attn_norm_w = new llaisysTensor_t[meta.nlayer];
+    w->attn_q_w = new llaisysTensor_t[meta.nlayer];
+    w->attn_q_b = new llaisysTensor_t[meta.nlayer];
+    w->attn_k_w = new llaisysTensor_t[meta.nlayer];
+    w->attn_k_b = new llaisysTensor_t[meta.nlayer];
+    w->attn_v_w = new llaisysTensor_t[meta.nlayer];
+    w->attn_v_b = new llaisysTensor_t[meta.nlayer];
+    w->attn_o_w = new llaisysTensor_t[meta.nlayer];
+    w->mlp_norm_w = new llaisysTensor_t[meta.nlayer];
+    w->mlp_gate_w = new llaisysTensor_t[meta.nlayer];
+    w->mlp_up_w = new llaisysTensor_t[meta.nlayer];
+    w->mlp_down_w = new llaisysTensor_t[meta.nlayer];
 
     for (size_t i = 0; i < meta.nlayer; i++) {
-        w->attn_norm_w[i] = {layers[i].attn_norm_w};
-        w->attn_q_w[i] = {layers[i].attn_q_w};
-        w->attn_q_b[i] = {layers[i].attn_q_b};
-        w->attn_k_w[i] = {layers[i].attn_k_w};
-        w->attn_k_b[i] = {layers[i].attn_k_b};
-        w->attn_v_w[i] = {layers[i].attn_v_w};
-        w->attn_v_b[i] = {layers[i].attn_v_b};
-        w->attn_o_w[i] = {layers[i].attn_o_w};
-        w->mlp_norm_w[i] = {layers[i].mlp_norm_w};
-        w->mlp_gate_w[i] = {layers[i].mlp_gate_w};
-        w->mlp_up_w[i] = {layers[i].mlp_up_w};
-        w->mlp_down_w[i] = {layers[i].mlp_down_w};
+        w->attn_norm_w[i] = new LlaisysTensor{layers[i].attn_norm_w};
+        w->attn_q_w[i] = new LlaisysTensor{layers[i].attn_q_w};
+        w->attn_q_b[i] = new LlaisysTensor{layers[i].attn_q_b};
+        w->attn_k_w[i] = new LlaisysTensor{layers[i].attn_k_w};
+        w->attn_k_b[i] = new LlaisysTensor{layers[i].attn_k_b};
+        w->attn_v_w[i] = new LlaisysTensor{layers[i].attn_v_w};
+        w->attn_v_b[i] = new LlaisysTensor{layers[i].attn_v_b};
+        w->attn_o_w[i] = new LlaisysTensor{layers[i].attn_o_w};
+        w->mlp_norm_w[i] = new LlaisysTensor{layers[i].mlp_norm_w};
+        w->mlp_gate_w[i] = new LlaisysTensor{layers[i].mlp_gate_w};
+        w->mlp_up_w[i] = new LlaisysTensor{layers[i].mlp_up_w};
+        w->mlp_down_w[i] = new LlaisysTensor{layers[i].mlp_down_w};
     }
 
     return w;
@@ -122,9 +126,10 @@ int64_t Qwen2Model::infer(const int64_t *token_ids, size_t ntoken) {
         auto v_flat = Tensor::create({ntoken, nkvh * dh}, meta.dtype, device_type, device_id);
         ops::linear(v_flat, attn_normed, layer.attn_v_w, layer.attn_v_b);
 
-        // Reshape to [ntoken, nhead, dh] for RoPE (contiguous needed for RoPE)
+        // Reshape to [ntoken, nhead, dh] for RoPE / attention (contiguous needed)
         auto q_for_rope = q_flat->view({ntoken, nh, dh})->contiguous();
         auto k_for_rope = k_flat->view({ntoken, nkvh, dh})->contiguous();
+        auto v_for_attn = v_flat->view({ntoken, nkvh, dh})->contiguous();
 
         // Position IDs
         {
@@ -170,10 +175,10 @@ int64_t Qwen2Model::infer(const int64_t *token_ids, size_t ntoken) {
             size_t cache_v_bytes = layer.cache_len * nkvh * dh * utils::dsize(meta.dtype);
             api->memcpy_sync(v_with_cache->data(), layer.v_cache->data(), cache_v_bytes, LLAISYS_MEMCPY_D2D);
             size_t new_v_bytes = ntoken * nkvh * dh * utils::dsize(meta.dtype);
-            api->memcpy_sync(v_with_cache->data() + cache_v_bytes, v_rope->data(), new_v_bytes, LLAISYS_MEMCPY_D2D);
+            api->memcpy_sync(v_with_cache->data() + cache_v_bytes, v_for_attn->data(), new_v_bytes, LLAISYS_MEMCPY_D2D);
         } else {
             k_with_cache = k_rope;
-            v_with_cache = v_rope;
+            v_with_cache = v_for_attn;
             total_len = ntoken;
         }
 
