@@ -57,6 +57,27 @@ private:
     size_t _cur_len = 0;   // 已写入缓存的 token 数
 
     tensor_t _last_logits; // forward 末尾的 logits，infer/step 对它 argmax
+
+    // ---- 预分配激活缓冲区（全模型推理复用，避免 forward 中频繁 cudaMalloc/cudaFree） ----
+    tensor_t _buf_tokens;
+    tensor_t _buf_pos_t;
+    tensor_t _buf_hidden;
+    tensor_t _buf_residual;
+    tensor_t _buf_h;
+    tensor_t _buf_q;
+    tensor_t _buf_k;
+    tensor_t _buf_v;
+    tensor_t _buf_attn3;
+    tensor_t _buf_o;
+    tensor_t _buf_gate;
+    tensor_t _buf_up;
+    tensor_t _buf_fused;
+    tensor_t _buf_down;
+    tensor_t _buf_last_logits;
+
+    tensor_t _buf_max_idx;
+    tensor_t _buf_max_val;
+    tensor_t _buf_idx_host;
 };
 
 } // namespace llaisys::model

@@ -66,6 +66,27 @@ Qwen2::Qwen2(const LlaisysQwen2Meta &meta, llaisysDeviceType_t device, int devic
         _k_cache.push_back(createTensor({m.maxseq, m.nkvh, m.dh}, dt));
         _v_cache.push_back(createTensor({m.maxseq, m.nkvh, m.dh}, dt));
     }
+
+    // 预分配激活缓冲区（一次性申请显存，全模型推理复用）
+    _buf_tokens = createTensor({m.maxseq}, LLAISYS_DTYPE_I64);
+    _buf_pos_t = createTensor({m.maxseq}, LLAISYS_DTYPE_I64);
+    _buf_hidden = createTensor({m.maxseq, m.hs}, dt);
+    _buf_residual = createTensor({m.maxseq, m.hs}, dt);
+    _buf_h = createTensor({m.maxseq, m.hs}, dt);
+    _buf_q = createTensor({m.maxseq, m.nh * m.dh}, dt);
+    _buf_k = createTensor({m.maxseq, m.nkvh * m.dh}, dt);
+    _buf_v = createTensor({m.maxseq, m.nkvh * m.dh}, dt);
+    _buf_attn3 = createTensor({m.maxseq, m.nh, m.dh}, dt);
+    _buf_o = createTensor({m.maxseq, m.hs}, dt);
+    _buf_gate = createTensor({m.maxseq, m.di}, dt);
+    _buf_up = createTensor({m.maxseq, m.di}, dt);
+    _buf_fused = createTensor({m.maxseq, m.di}, dt);
+    _buf_down = createTensor({m.maxseq, m.hs}, dt);
+    _buf_last_logits = createTensor({m.maxseq, m.voc}, dt);
+
+    _buf_max_idx = createTensor({1}, LLAISYS_DTYPE_I64);
+    _buf_max_val = createTensor({1}, dt);
+    _buf_idx_host = Tensor::create({1}, LLAISYS_DTYPE_I64, LLAISYS_DEVICE_CPU, 0);
 }
 
 void Qwen2::loadWeight(const std::string &name, const void *data) {
@@ -160,29 +181,39 @@ int64_t Qwen2::step(int64_t token_id) {
 // ============ 一次完整前向 ============
 void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
     const auto &m = _meta;
-    const size_t hs = m.hs, nh = m.nh, nkvh = m.nkvh, dh = m.dh, di = m.di;
+    const size_t hs = m.hs, nh = m.nh, nkvh = m.nkvh, dh = m.dh;
     const float theta = static_cast<float>(m.theta);
     const float eps = static_cast<float>(m.epsilon);
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
-    const auto dt = m.dtype;
 
     // tokens 与全局位置（decode 时位置是 _cur_len，不是 0）
-    auto tokens = createTensor({ntoken}, LLAISYS_DTYPE_I64);
+    auto tokens = _buf_tokens->slice(0, 0, ntoken);
     tokens->load(token_ids);
 
     std::vector<int64_t> pos(ntoken);
     for (size_t i = 0; i < ntoken; i++) {
         pos[i] = static_cast<int64_t>(_cur_len + i);
     }
-    auto pos_t = createTensor({ntoken}, LLAISYS_DTYPE_I64);
+    auto pos_t = _buf_pos_t->slice(0, 0, ntoken);
     pos_t->load(pos.data());
 
     // embedding
-    auto hidden = createTensor({ntoken, hs}, dt);
+    auto hidden = _buf_hidden->slice(0, 0, ntoken);
     ops::embedding(hidden, tokens, _in_embed);
 
-    auto residual = createTensor({ntoken, hs}, dt);
-    auto h = createTensor({ntoken, hs}, dt);
+    auto residual = _buf_residual->slice(0, 0, ntoken);
+    auto h = _buf_h->slice(0, 0, ntoken);
+
+    auto q = _buf_q->slice(0, 0, ntoken);
+    auto k = _buf_k->slice(0, 0, ntoken);
+    auto v = _buf_v->slice(0, 0, ntoken);
+    auto attn3 = _buf_attn3->slice(0, 0, ntoken);
+    auto o = _buf_o->slice(0, 0, ntoken);
+
+    auto gate = _buf_gate->slice(0, 0, ntoken);
+    auto up = _buf_up->slice(0, 0, ntoken);
+    auto fused = _buf_fused->slice(0, 0, ntoken);
+    auto down = _buf_down->slice(0, 0, ntoken);
 
     for (size_t l = 0; l < m.nlayer; l++) {
         // ---- 注意力子块 ----
@@ -192,9 +223,6 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
         residual->copyFrom(*hidden);
         ops::rms_norm(h, hidden, _attn_norm_w[l], eps);
 
-        auto q = createTensor({ntoken, nh * dh}, dt);
-        auto k = createTensor({ntoken, nkvh * dh}, dt);
-        auto v = createTensor({ntoken, nkvh * dh}, dt);
         ops::linear(q, h, _attn_q_w[l], _attn_q_b[l]);
         ops::linear(k, h, _attn_k_w[l], _attn_k_b[l]);
         ops::linear(v, h, _attn_v_w[l], _attn_v_b[l]);
@@ -213,10 +241,8 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
         auto k_cached = _k_cache[l]->slice(0, 0, _cur_len + ntoken);
         auto v_cached = _v_cache[l]->slice(0, 0, _cur_len + ntoken);
 
-        auto attn3 = createTensor({ntoken, nh, dh}, dt);
         ops::self_attention(attn3, q3, k_cached, v_cached, scale);
 
-        auto o = createTensor({ntoken, hs}, dt);
         ops::linear(o, attn3->view({ntoken, hs}), _attn_o_w[l], nullptr);
         ops::add(hidden, residual, o);
 
@@ -224,13 +250,9 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
         residual->copyFrom(*hidden);
         ops::rms_norm(h, hidden, _mlp_norm_w[l], eps);
 
-        auto gate = createTensor({ntoken, di}, dt);
-        auto up = createTensor({ntoken, di}, dt);
         ops::linear(gate, h, _mlp_gate_w[l], nullptr);
         ops::linear(up, h, _mlp_up_w[l], nullptr);
-        auto fused = createTensor({ntoken, di}, dt);
         ops::swiglu(fused, gate, up);
-        auto down = createTensor({ntoken, hs}, dt);
         ops::linear(down, fused, _mlp_down_w[l], nullptr);
         ops::add(hidden, residual, down);
     }
@@ -240,7 +262,7 @@ void Qwen2::forward(const int64_t *token_ids, size_t ntoken) {
     // 输出归一化 + lm_head（tied 模型复用嵌入表）
     ops::rms_norm(h, hidden, _out_norm_w, eps);
     const tensor_t &lm_w = _out_embed ? _out_embed : _in_embed;
-    _last_logits = createTensor({ntoken, m.voc}, dt);
+    _last_logits = _buf_last_logits->slice(0, 0, ntoken);
     ops::linear(_last_logits, h, lm_w, nullptr);
 }
 
@@ -255,12 +277,10 @@ int64_t Qwen2::argmaxLogits(const tensor_t &logits) const {
     // argmax 输出 max_idx 与 vals 同设备：vals 在 GPU 时 max_idx 也在 GPU。
     // 不能直接 *reinterpret_cast(max_idx->data()) —— 那是 GPU 显存地址，
     // CPU 解引用立即 SIGSEGV。用 to(LLAISYS_DEVICE_CPU) 触发 D2H 拷贝拉回 Host 再读。
-    auto max_idx = createTensor({1}, LLAISYS_DTYPE_I64);
-    auto max_val = createTensor({1}, _meta.dtype);
-    ops::argmax(max_idx, max_val, vals);
+    ops::argmax(_buf_max_idx, _buf_max_val, vals);
 
-    auto idx_host = max_idx->to(LLAISYS_DEVICE_CPU);
-    return *reinterpret_cast<const int64_t *>(idx_host->data());
+    _buf_idx_host->copyFrom(*_buf_max_idx);
+    return *reinterpret_cast<const int64_t *>(_buf_idx_host->data());
 }
 
 tensor_t Qwen2::createTensor(const std::vector<size_t> &shape, llaisysDataType_t dtype) const {
