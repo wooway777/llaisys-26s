@@ -35,47 +35,11 @@ PYTHONPATH=/data/llaisys/python /data/venv/bin/python test/test_infer.py \
 - `--device nvidia`：指定 llaisys 后端；HF 参考模型也会被放到对应 torch device
 - `--max_steps`：生成 token 数上限，默认 128
 
-输出格式：
-```
-=== Answer ===          # HF 参考结果 + 耗时
-=== Your Result ===     # llaisys 结果 + 耗时
-Test passed!            # token 序列一致则通过
-```
-
 ---
 
-## 2. 跑分记录
+## 2. 优化记录
 
-> 模型：DeepSeek-R1-Distill-Qwen-1.5B
-> Prompt：`"Who are you?"`
-> 模式：`--test`（greedy，确定性）
-> max_steps=128
-
-| 序号 | 日期 | 后端 | HF 耗时 | llaisys 耗时 | 加速比 | 通过 | 变更说明 |
-|---|---|---|---|---|---|---|---|
-| 1 | 2026-08-12 | nvidia | 2.08 s | 34.01 s | 0.06×（慢 16.4×） | ✅ | 基线：NVIDIA 后端首次跑通，token 序列与 HF 完全一致 |
-
----
-
-## 3. 优化记录
-
-### 2026-08-12 · 基线建立
-**目标**：让 NVIDIA 后端跑通 DeepSeek-R1-Distill-Qwen-1.5B 推理，输出与 HF 严格一致。
-
-**结果**：
-- ✅ 正确性：token 序列与 HF 完全相同（`Test passed!`）
-- ⚠️ 性能：llaisys 34.01 s vs HF 2.08 s，**慢约 16 倍**
-
-**输出样例**（双方一致）：
-```
-<｜User｜>Who are you?<｜Assistant｜>
-
-Greetings! I'm DeepSeek-R1, an artificial intelligence assistant created by DeepSeek. I'm at your service and would be delighted to assist you with any inquiries or tasks you may have.
-```
-
----
-
-### 2026-08-12 · nsys profiling 定位瓶颈
+### nsys profiling 定位瓶颈
 
 **目标**：用 NVIDIA Nsight Systems 抓一次完整推理轨迹，定位 34 s 耗时的真实瓶颈，区分 CPU/Driver 开销与 GPU Kernel 开销。
 
@@ -144,6 +108,32 @@ nsys profile \
 
 2. **GPU 端，`self_attention_kernel` + `linear_kernel` 占了 GPU kernel 时间的 96%。**
    - `self_attention_kernel` 单次 6.47 ms，是绝对热点。朴素实现：直接在 global memory 做 Q×K → softmax → ×V。
-   - `linear_kernel` 单次 0.266 ms，调了 6,304 次（28 层 × 7 个 linear × 32 步 ≈ 6,272，吻合）。
-     朴素 1D grid-stride loop。
+   - `linear_kernel` 单次 0.266 ms，调了 6,304 次。朴素 1D grid-stride loop。
 
+---
+
+### 优化：激活内存预分配与复用
+
+**目标**：消除 `Qwen2::forward` 每步每层 `createTensor` 触发的 `cudaMalloc`/`cudaFree`，
+把所有临时激活 tensor 提到构造时一次性申请，推理全程零拷贝切片复用。
+
+**改动**：
+
+`src/models/qwen2/qwen2.hpp`：新增 17 个预分配激活缓冲区成员变量
+- `_buf_tokens / _buf_pos_t / _buf_hidden / _buf_residual / _buf_h`
+- `_buf_q / _buf_k / _buf_v / _buf_attn3 / _buf_o`
+- `_buf_gate / _buf_up / _buf_fused / _buf_down / _buf_last_logits`
+- `_buf_max_idx / _buf_max_val / _buf_idx_host`（argmax 用）
+
+`src/models/qwen2/qwen2.cpp`：
+- 构造函数末尾按 `m.maxseq` 一次性 `createTensor` 上面所有缓冲区；
+  `_buf_idx_host` 直接在 CPU 上分配（用于 argmax 的 D2H 落点）
+- `forward()` 中所有原 `createTensor({ntoken, ...}, dt)` 改为 `_buf_xxx->slice(0, 0, ntoken)`，
+  不再每步分配；权重缓冲区大小按 `maxseq` 预留，按当前 `ntoken` 切片
+- `argmaxLogits()` 改用 `_buf_max_idx / _buf_max_val`，并 `_buf_idx_host->copyFrom(*_buf_max_idx)`
+  替代原来的 `max_idx->to(CPU)`（避免每次新建 host tensor）
+
+**结果**
+
+- `cudaFree` API 耗时：从 7.62 秒 (8716 次调用) 暴降至 0.029 秒 (413 次调用)！
+- `cudaMalloc` API 耗时：从 8749 次降低到仅 446 次（仅剩模型加载时的必要初始化）。
