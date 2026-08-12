@@ -37,6 +37,20 @@ __C {
 
     __export struct LlaisysQwen2Weights *llaisysQwen2ModelWeights(struct LlaisysQwen2Model * model);
 
+    __export int llaisysQwen2ModelLoadWeight(
+        struct LlaisysQwen2Model *model,
+        const char *name,
+        const void *data,
+        size_t nbytes);
+
+    __export size_t llaisysQwen2ModelLoadedWeightCount(
+        struct LlaisysQwen2Model *model);
+
+    __export size_t llaisysQwen2ModelExpectedWeightCount(
+        struct LlaisysQwen2Model *model);
+
+    __export void llaisysQwen2ModelReset(struct LlaisysQwen2Model *model);
+
     __export int64_t llaisysQwen2ModelInfer(struct LlaisysQwen2Model * model, int64_t * token_ids, size_t ntoken);
 }
 #endif // LLAISYS_MODELS_QWEN2_H

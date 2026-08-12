@@ -1,0 +1,120 @@
+#include "add_metax.hpp"
+
+#include <mcr/mc_runtime.h>
+#include <maca_fp16.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace llaisys::ops::metax {
+namespace {
+
+__device__ float bf16ToFloat(uint16_t value) {
+    return __uint_as_float(static_cast<uint32_t>(value) << 16);
+}
+
+__device__ uint16_t floatToBf16(float value) {
+    uint32_t bits = __float_as_uint(value);
+    const uint32_t rounding_bias = 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+__global__ void addF32(float *output,
+                       const float *left,
+                       const float *right,
+                       size_t numel) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < numel) {
+        output[index] = left[index] + right[index];
+    }
+}
+
+__global__ void addF16(uint16_t *output,
+                       const uint16_t *left,
+                       const uint16_t *right,
+                       size_t numel) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < numel) {
+        const __half left_value =
+            *reinterpret_cast<const __half *>(left + index);
+        const __half right_value =
+            *reinterpret_cast<const __half *>(right + index);
+
+        const __half result = __float2half_rn(
+            __half2float(left_value) + __half2float(right_value));
+
+        output[index] =
+            *reinterpret_cast<const uint16_t *>(&result);
+    }
+}
+
+__global__ void addBf16(uint16_t *output,
+                        const uint16_t *left,
+                        const uint16_t *right,
+                        size_t numel) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < numel) {
+        output[index] = floatToBf16(
+            bf16ToFloat(left[index]) +
+            bf16ToFloat(right[index]));
+    }
+}
+
+void checkLaunch() {
+    const mcError_t status = mcGetLastError();
+    if (status != mcSuccess) {
+        throw std::runtime_error(
+            std::string("MetaX add kernel launch failed: ") +
+            mcGetErrorString(status));
+    }
+}
+
+} // namespace
+
+void add(std::byte *output,
+         const std::byte *left,
+         const std::byte *right,
+         llaisysDataType_t dtype,
+         size_t numel) {
+    if (numel == 0) {
+        return;
+    }
+
+    constexpr size_t threads = 256;
+    const size_t blocks = (numel + threads - 1) / threads;
+
+    switch (dtype) {
+    case LLAISYS_DTYPE_F32:
+        addF32<<<blocks, threads>>>(
+            reinterpret_cast<float *>(output),
+            reinterpret_cast<const float *>(left),
+            reinterpret_cast<const float *>(right),
+            numel);
+        break;
+
+    case LLAISYS_DTYPE_F16:
+        addF16<<<blocks, threads>>>(
+            reinterpret_cast<uint16_t *>(output),
+            reinterpret_cast<const uint16_t *>(left),
+            reinterpret_cast<const uint16_t *>(right),
+            numel);
+        break;
+
+    case LLAISYS_DTYPE_BF16:
+        addBf16<<<blocks, threads>>>(
+            reinterpret_cast<uint16_t *>(output),
+            reinterpret_cast<const uint16_t *>(left),
+            reinterpret_cast<const uint16_t *>(right),
+            numel);
+        break;
+
+    default:
+        throw std::invalid_argument(
+            "Unsupported MetaX add data type");
+    }
+
+    checkLaunch();
+}
+
+} // namespace llaisys::ops::metax

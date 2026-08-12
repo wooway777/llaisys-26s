@@ -1,0 +1,234 @@
+#include "linear_metax.hpp"
+#include "ops/metax_common.hpp"
+
+#include <mcblas/mcblas.h>
+
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace llaisys::ops::metax {
+namespace {
+
+template <typename T>
+__global__ void linearKernel(T *output,
+                             const T *input,
+                             const T *weight,
+                             const T *bias,
+                             size_t rows,
+                             size_t output_features,
+                             size_t input_features) {
+    const size_t output_index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t output_count =
+        rows * output_features;
+
+    if (output_index >= output_count) {
+        return;
+    }
+
+    const size_t row =
+        output_index / output_features;
+
+    const size_t feature =
+        output_index % output_features;
+
+    const size_t input_offset =
+        row * input_features;
+
+    const size_t weight_offset =
+        feature * input_features;
+
+    float result = 0.0f;
+
+    for (size_t index = 0;
+         index < input_features;
+         ++index) {
+        result +=
+            common::toFloat(input[input_offset + index]) *
+            common::toFloat(weight[weight_offset + index]);
+    }
+
+    if (bias != nullptr) {
+        result += common::toFloat(bias[feature]);
+    }
+
+    output[output_index] =
+        common::fromFloat<T>(result);
+}
+
+__global__ void fillBiasF32(float *output,
+                            const float *bias,
+                            size_t output_count,
+                            size_t output_features) {
+    const size_t index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (index < output_count) {
+        output[index] =
+            bias[index % output_features];
+    }
+}
+
+void checkMcblas(mcblasStatus_t status,
+                 const char *operation) {
+    if (static_cast<int>(status) != 0) {
+        throw std::runtime_error(
+            std::string(operation) +
+            " failed, mcBLAS status=" +
+            std::to_string(static_cast<int>(status)));
+    }
+}
+
+mcblasHandle_t getMcblasHandle() {
+    static mcblasHandle_t handle = [] {
+        mcblasHandle_t h = nullptr;
+
+        checkMcblas(
+            mcblasCreate(&h),
+            "mcblasCreate");
+
+        checkMcblas(
+            mcblasSetMathMode(
+                h,
+                MCBLAS_TF32_TENSOR_OP_MATH),
+            "mcblasSetMathMode(TF32)");
+
+        return h;
+    }();
+
+    return handle;
+}
+
+void linearF32(float *output,
+               const float *input,
+               const float *weight,
+               const float *bias,
+               size_t rows,
+               size_t output_features,
+               size_t input_features) {
+
+    const float alpha = 1.0f;
+    float beta = 0.0f;
+
+    /*
+     * If bias exists, initialize C with the broadcast bias and
+     * use beta = 1 in GEMM:
+     *
+     *     C = A * B + C
+     *
+     * This keeps the bias inside the BLAS accumulation path,
+     * closer to torch linear/addmm semantics.
+     */
+    if (bias != nullptr) {
+        const size_t output_count =
+            rows * output_features;
+
+        constexpr size_t threads = 256;
+        const size_t blocks =
+            (output_count + threads - 1) / threads;
+
+        fillBiasF32<<<blocks, threads>>>(
+            output,
+            bias,
+            output_count,
+            output_features);
+
+        common::checkLaunch(
+            "MetaX linear bias fill kernel");
+
+        beta = 1.0f;
+    }
+
+    /*
+     * Row-major:
+     *
+     * Y = X * W^T
+     *
+     * Interpreting the same buffers as column-major:
+     *
+     * Y^T = W * X^T
+     */
+    checkMcblas(
+        mcblasSgemm(
+            getMcblasHandle(),
+
+            MCBLAS_OP_T,
+            MCBLAS_OP_N,
+
+            static_cast<int>(output_features),
+            static_cast<int>(rows),
+            static_cast<int>(input_features),
+
+            &alpha,
+
+            weight,
+            static_cast<int>(input_features),
+
+            input,
+            static_cast<int>(input_features),
+
+            &beta,
+
+            output,
+            static_cast<int>(output_features)),
+        "mcblasSgemm");
+}
+
+} // namespace
+
+void linear(std::byte *output,
+            const std::byte *input,
+            const std::byte *weight,
+            const std::byte *bias,
+            llaisysDataType_t dtype,
+            size_t rows,
+            size_t output_features,
+            size_t input_features) {
+
+    const size_t output_count =
+        rows * output_features;
+
+    if (output_count == 0) {
+        return;
+    }
+
+    if (dtype == LLAISYS_DTYPE_F32) {
+        return linearF32(
+            reinterpret_cast<float *>(output),
+            reinterpret_cast<const float *>(input),
+            reinterpret_cast<const float *>(weight),
+            reinterpret_cast<const float *>(bias),
+            rows,
+            output_features,
+            input_features);
+    }
+
+    constexpr size_t threads = 256;
+
+    const size_t blocks =
+        (output_count + threads - 1) / threads;
+
+    common::dispatchFloatType(
+        dtype,
+        [&](auto *type_tag) {
+            using Scalar =
+                typename std::remove_pointer<
+                    decltype(type_tag)>::type;
+
+            linearKernel<<<blocks, threads>>>(
+                reinterpret_cast<Scalar *>(output),
+                reinterpret_cast<const Scalar *>(input),
+                reinterpret_cast<const Scalar *>(weight),
+                reinterpret_cast<const Scalar *>(bias),
+                rows,
+                output_features,
+                input_features);
+        });
+
+    common::checkLaunch(
+        "MetaX linear kernel");
+}
+
+} // namespace llaisys::ops::metax

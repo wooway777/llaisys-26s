@@ -1,0 +1,118 @@
+#include "self_attention_iluvatar.hpp"
+#include "ops/iluvatar_common.cuh"
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+
+namespace llaisys::ops::iluvatar {
+namespace {
+
+template <typename T>
+__device__ float attentionScore(const T *query,
+                                const T *key,
+                                size_t query_token,
+                                size_t key_token,
+                                size_t query_head,
+                                size_t key_value_head,
+                                size_t query_heads,
+                                size_t key_value_heads,
+                                size_t dimension,
+                                float scale) {
+    const size_t query_offset =
+        (query_token * query_heads + query_head) * dimension;
+    const size_t key_offset =
+        (key_token * key_value_heads + key_value_head) * dimension;
+    float score = 0.0f;
+    for (size_t index = 0; index < dimension; ++index) {
+        score += common::toFloat(query[query_offset + index])
+            * common::toFloat(key[key_offset + index]);
+    }
+    return score * scale;
+}
+
+template <typename T>
+__global__ void selfAttentionKernel(T *output,
+                                    const T *query,
+                                    const T *key,
+                                    const T *value,
+                                    size_t query_length,
+                                    size_t key_length,
+                                    size_t query_heads,
+                                    size_t key_value_heads,
+                                    size_t query_key_dimension,
+                                    size_t value_dimension,
+                                    float scale) {
+    const size_t output_index = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t output_count = query_length * query_heads * value_dimension;
+    if (output_index >= output_count) {
+        return;
+    }
+    const size_t value_column = output_index % value_dimension;
+    const size_t token_head = output_index / value_dimension;
+    const size_t query_head = token_head % query_heads;
+    const size_t query_token = token_head / query_heads;
+    const size_t heads_per_group = query_heads / key_value_heads;
+    const size_t key_value_head = query_head / heads_per_group;
+    const size_t prefix_length = key_length - query_length;
+    const size_t maximum_key = prefix_length + query_token;
+
+    float maximum_score = -INFINITY;
+    for (size_t key_token = 0; key_token <= maximum_key; ++key_token) {
+        const float score = attentionScore(
+            query, key, query_token, key_token, query_head, key_value_head,
+            query_heads, key_value_heads, query_key_dimension, scale);
+        maximum_score = fmaxf(maximum_score, score);
+    }
+
+    float exponential_sum = 0.0f;
+    float weighted_value = 0.0f;
+    for (size_t key_token = 0; key_token <= maximum_key; ++key_token) {
+        const float score = attentionScore(
+            query, key, query_token, key_token, query_head, key_value_head,
+            query_heads, key_value_heads, query_key_dimension, scale);
+        const float probability = expf(score - maximum_score);
+        const size_t value_offset =
+            (key_token * key_value_heads + key_value_head) * value_dimension;
+        exponential_sum += probability;
+        weighted_value += probability
+            * common::toFloat(value[value_offset + value_column]);
+    }
+    output[output_index] =
+        common::fromFloat<T>(weighted_value / exponential_sum);
+}
+
+} // namespace
+
+void selfAttention(std::byte *output,
+                   const std::byte *query,
+                   const std::byte *key,
+                   const std::byte *value,
+                   llaisysDataType_t dtype,
+                   size_t query_length,
+                   size_t key_length,
+                   size_t query_heads,
+                   size_t key_value_heads,
+                   size_t query_key_dimension,
+                   size_t value_dimension,
+                   float scale) {
+    const size_t output_count = query_length * query_heads * value_dimension;
+    if (output_count == 0) {
+        return;
+    }
+    constexpr size_t threads = 256;
+    const size_t blocks = (output_count + threads - 1) / threads;
+    common::dispatchFloatType(dtype, [&](auto *type_tag) {
+        using Scalar = typename std::remove_pointer<decltype(type_tag)>::type;
+        selfAttentionKernel<<<blocks, threads>>>(
+            reinterpret_cast<Scalar *>(output),
+            reinterpret_cast<const Scalar *>(query),
+            reinterpret_cast<const Scalar *>(key),
+            reinterpret_cast<const Scalar *>(value),
+            query_length, key_length, query_heads, key_value_heads,
+            query_key_dimension, value_dimension, scale);
+    });
+    common::checkLaunch("Iluvatar self-attention kernel");
+}
+
+} // namespace llaisys::ops::iluvatar
