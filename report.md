@@ -109,3 +109,5 @@ Test passed!
 
 ![rms+rope](./ima/rms+rope.png)
 ![seattention+swi.png](./ima/seattention+swi.png)
+
+### 其余部分没有时间做展示了，代码应该是全部可以复现的
