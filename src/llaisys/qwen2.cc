@@ -6,8 +6,22 @@
 #include "../utils/check.hpp"
 
 #include <array>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <vector>
+
+namespace {
+
+void reportCAPIError(const char *function, const std::exception &error) noexcept {
+    std::fprintf(stderr, "[ERROR] %s failed: %s\n", function, error.what());
+}
+
+void reportUnknownCAPIError(const char *function) noexcept {
+    std::fprintf(stderr, "[ERROR] %s failed with an unknown exception.\n", function);
+}
+
+} // namespace
 
 struct LlaisysQwen2Model {
     std::unique_ptr<llaisys::models::Qwen2Model> backend;
@@ -69,18 +83,25 @@ LlaisysQwen2Model *llaisysQwen2ModelCreate(
     llaisysDeviceType_t device,
     int *device_ids,
     int ndevice) {
+    try {
+        CHECK_ARGUMENT(
+            meta != nullptr,
+            "Qwen2 metadata must not be null.");
 
-    CHECK_ARGUMENT(
-        meta != nullptr,
-        "Qwen2 metadata must not be null.");
+        auto backend = std::make_unique<llaisys::models::Qwen2Model>(
+            *meta,
+            device,
+            device_ids,
+            ndevice);
 
-    auto backend = std::make_unique<llaisys::models::Qwen2Model>(
-        *meta,
-        device,
-        device_ids,
-        ndevice);
-
-    return new LlaisysQwen2Model(std::move(backend));
+        return new LlaisysQwen2Model(std::move(backend));
+    } catch (const std::exception &error) {
+        reportCAPIError(__func__, error);
+        return nullptr;
+    } catch (...) {
+        reportUnknownCAPIError(__func__);
+        return nullptr;
+    }
 }
 
 void llaisysQwen2ModelDestroy(
@@ -91,18 +112,32 @@ void llaisysQwen2ModelDestroy(
 
 LlaisysQwen2Weights *llaisysQwen2ModelWeights(
     LlaisysQwen2Model *model) {
-
-    CHECK_ARGUMENT(model != nullptr, "Qwen2 model must not be null.");
-    return &model->exposed_weights;
+    try {
+        CHECK_ARGUMENT(model != nullptr, "Qwen2 model must not be null.");
+        return &model->exposed_weights;
+    } catch (const std::exception &error) {
+        reportCAPIError(__func__, error);
+        return nullptr;
+    } catch (...) {
+        reportUnknownCAPIError(__func__);
+        return nullptr;
+    }
 }
 
 int64_t llaisysQwen2ModelInfer(
     LlaisysQwen2Model *model,
     int64_t *token_ids,
     size_t ntoken) {
-
-    CHECK_ARGUMENT(model != nullptr, "Qwen2 model must not be null.");
-    return model->backend->infer(token_ids, ntoken);
+    try {
+        CHECK_ARGUMENT(model != nullptr, "Qwen2 model must not be null.");
+        return model->backend->infer(token_ids, ntoken);
+    } catch (const std::exception &error) {
+        reportCAPIError(__func__, error);
+        return -1;
+    } catch (...) {
+        reportUnknownCAPIError(__func__);
+        return -1;
+    }
 }
 
 } // extern "C"

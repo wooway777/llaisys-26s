@@ -449,6 +449,8 @@ class Qwen2:
                     len(current_tokens),
                 )
             )
+            if next_token < 0:
+                raise RuntimeError("Qwen2 backend inference failed")
             output.append(next_token)
 
             if next_token == self.meta.end_token:
