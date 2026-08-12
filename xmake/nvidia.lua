@@ -1,0 +1,3 @@
+-- CUDA sources are added to the final shared-library target in xmake.lua.
+-- Keeping them in that target allows Xmake to perform one device-link step
+-- and emit the registration symbols required when libllaisys.so is loaded.

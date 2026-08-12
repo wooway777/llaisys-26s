@@ -7,8 +7,9 @@
   #include "../../ops/rms_norm/op.hpp"
   #include "../../ops/rope/op.hpp"
   #include "../../ops/self_attention/op.hpp"
-  #include "../../ops/swiglu/op.hpp"
-  #include "../../utils.hpp"
+#include "../../ops/swiglu/op.hpp"
+#include "../../core/llaisys_core.hpp"
+#include "../../utils.hpp"
 
   #include <cmath>
   #include <cstring>
@@ -21,8 +22,8 @@
       llaisysDeviceType_t device,
       int device_id)
       : _meta(meta), _device(device), _device_id(device_id) {
-      CHECK_ARGUMENT(device == LLAISYS_DEVICE_CPU,
-                     "Assignment 3 currently supports CPU only");
+      CHECK_ARGUMENT(device == LLAISYS_DEVICE_CPU || device == LLAISYS_DEVICE_NVIDIA,
+                     "unsupported Qwen2 device");
       CHECK_ARGUMENT(meta.nh % meta.nkvh == 0,
                      "number of attention heads must divide KV heads");
       CHECK_ARGUMENT(meta.dh * meta.nh == meta.hs,
@@ -84,13 +85,17 @@
     tensor_t values,
     size_t start_pos
   ) const {
-    CHECK_ARGUMENT(cache->deviceType() == LLAISYS_DEVICE_CPU, "CPU cache copy expected");
     CHECK_ARGUMENT(values->isContiguous() && cache->isContiguous(), "KV Cache tensors must be contiguous");
 
     const size_t bytes = values->numel() * values->elementSize();
     const size_t cache_offset = start_pos * _meta.nkvh * _meta.dh * cache->elementSize();
 
-    std::memcpy(cache->data() + cache_offset, values->data(), bytes);
+    core::context().setDevice(cache->deviceType(), cache->deviceId());
+    core::context().runtime().api()->memcpy_sync(
+        cache->data() + cache_offset,
+        values->data(),
+        bytes,
+        cache->deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_D2D);
   }
 
   int64_t Qwen2Model::infer(
@@ -191,7 +196,13 @@
     auto max_idx = Tensor::create({1}, LLAISYS_DTYPE_I64, _device, _device_id);
     auto max_val = createTensor({1});
     ops::argmax(max_idx, max_val, logits_1d);
-    int64_t next_token = *reinterpret_cast<const int64_t *>(max_idx->data());
+    int64_t next_token = 0;
+    core::context().setDevice(max_idx->deviceType(), max_idx->deviceId());
+    core::context().runtime().api()->memcpy_sync(
+        &next_token,
+        max_idx->data(),
+        sizeof(next_token),
+        max_idx->deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_D2H);
     
     _position += ntoken;
     return next_token;

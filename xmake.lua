@@ -120,6 +120,13 @@ target("llaisys")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
     add_deps("llaisys-models")
+    if has_config("nv-gpu") then
+        add_rules("cuda")
+        set_values("cuda.rdc", false)
+        add_links("cudart", "cublas")
+        add_files("src/device/nvidia/*.cu")
+        add_files("src/ops/*/nvidia/*.cu")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")

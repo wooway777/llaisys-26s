@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/self_attention_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/self_attention_nvidia.hpp"
+#endif
 
 namespace llaisys::ops {
 
@@ -44,23 +47,19 @@ void self_attention(
                 k->isContiguous() && v->isContiguous(),
             "SelfAttention: all tensors must be contiguous.");
 
-    if (attn_val->deviceType() != LLAISYS_DEVICE_CPU) {
+    llaisys::core::context().setDevice(attn_val->deviceType(), attn_val->deviceId());
+    switch (attn_val->deviceType()) {
+    case LLAISYS_DEVICE_CPU:
+        return cpu::self_attention(attn_val->data(), q->data(), k->data(), v->data(), attn_val->dtype(),
+                                   q_len, kv_len, n_heads, kv_heads, head_dim, value_dim, scale);
+#ifdef ENABLE_NVIDIA_API
+    case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::self_attention(attn_val->data(), q->data(), k->data(), v->data(), attn_val->dtype(),
+                                      q_len, kv_len, n_heads, kv_heads, head_dim, value_dim, scale);
+#endif
+    default:
         EXCEPTION_UNSUPPORTED_DEVICE;
     }
-
-    cpu::self_attention(
-        attn_val->data(),
-        q->data(),
-        k->data(),
-        v->data(),
-        attn_val->dtype(),
-        q_len,
-        kv_len,
-        n_heads,
-        kv_heads,
-        head_dim,
-        value_dim,
-        scale);
 }
 
 } // namespace llaisys::ops

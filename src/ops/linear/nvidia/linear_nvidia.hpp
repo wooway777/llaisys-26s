@@ -1,0 +1,8 @@
+#pragma once
+
+#include "llaisys.h"
+
+namespace llaisys::ops::nvidia {
+void linear(std::byte *out, const std::byte *in, const std::byte *weight, const std::byte *bias,
+            llaisysDataType_t dtype, size_t rows, size_t in_features, size_t out_features);
+}

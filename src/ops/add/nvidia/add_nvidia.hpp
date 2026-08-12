@@ -1,0 +1,7 @@
+#pragma once
+
+#include "llaisys.h"
+
+namespace llaisys::ops::nvidia {
+void add(std::byte *c, const std::byte *a, const std::byte *b, llaisysDataType_t dtype, size_t numel);
+}

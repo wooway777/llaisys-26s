@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/linear_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/linear_nvidia.hpp"
+#endif
 
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
@@ -42,18 +45,18 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
                 (bias == nullptr || bias->isContiguous()),
             "Linear: all tensors must be contiguous.");
 
-    if (out->deviceType() != LLAISYS_DEVICE_CPU) {
+    llaisys::core::context().setDevice(out->deviceType(), out->deviceId());
+    switch (out->deviceType()) {
+    case LLAISYS_DEVICE_CPU:
+        return cpu::linear(out->data(), in->data(), weight->data(), bias == nullptr ? nullptr : bias->data(),
+                           out->dtype(), rows, in_features, out_features);
+#ifdef ENABLE_NVIDIA_API
+    case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::linear(out->data(), in->data(), weight->data(), bias == nullptr ? nullptr : bias->data(),
+                              out->dtype(), rows, in_features, out_features);
+#endif
+    default:
         EXCEPTION_UNSUPPORTED_DEVICE;
     }
-
-    cpu::linear(
-        out->data(),
-        in->data(),
-        weight->data(),
-        bias == nullptr ? nullptr : bias->data(),
-        out->dtype(),
-        rows,
-        in_features,
-        out_features);
 }
 } // namespace llaisys::ops
