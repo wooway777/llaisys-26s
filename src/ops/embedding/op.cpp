@@ -5,6 +5,10 @@
 
 #include "cpu/embedding_cpu.hpp"
 
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/embedding_nvidia.hpp"
+#endif
+
 // ============ embedding 算子入口（设备无关） ============
 // 运行时按 deviceType 选 CPU/NVIDIA 后端
 //
@@ -52,8 +56,9 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
                               weight->shape()[1]);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::embedding(out->data(), index->data(), weight->data(),
+                                 out->dtype(), index->shape()[0], weight->shape()[0],
+                                 weight->shape()[1]);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

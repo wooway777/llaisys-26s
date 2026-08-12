@@ -5,6 +5,10 @@
 
 #include "cpu/swiglu_cpu.hpp"
 
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/swiglu_nvidia.hpp"
+#endif
+
 // ============ SwiGLU 算子入口（设备无关） ============
 // SwiGLU（Swish-Gated Linear Unit）是 element-wise 算子：
 //   out = up ⊙ Swish(gate) = up ⊙ (gate * sigmoid(gate))
@@ -29,8 +33,8 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
     switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
+        return nvidia::swiglu(out->data(), gate->data(), up->data(),
+                              out->dtype(), out->numel());
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;
