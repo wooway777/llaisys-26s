@@ -18,6 +18,23 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+target("llaisys-models")
+    set_kind("static")
+    add_deps("llaisys-tensor")
+    add_deps("llaisys-ops")
+
+    set_languages("cxx17")
+    set_warnings("all", "error")
+
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+    add_files("src/models/*/*.cpp")
+
+    on_install(function (target) end)
+target_end()
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -102,9 +119,20 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    add_deps("llaisys-models")
 
     set_languages("cxx17")
     set_warnings("all", "error")
+
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas", "-fopenmp")
+        add_ldflags("-fopenmp")
+        add_links("gomp")
+        -- Dependencies are emitted before static libraries; keep libgomp even
+        -- when the linker has not reached the OpenMP-using objects yet.
+        add_ldflags("-Wl,--no-as-needed", "-Wl,--as-needed")
+    end
+    
     add_files("src/llaisys/*.cc")
     set_installdir(".")
 

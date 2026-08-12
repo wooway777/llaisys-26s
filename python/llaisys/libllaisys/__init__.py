@@ -1,6 +1,12 @@
 import os
 import sys
 import ctypes
+
+from .qwen2 import load_qwen2
+from .qwen2 import LlaisysQwen2Meta
+from .qwen2 import LlaisysQwen2Weights
+from .qwen2 import llaisysQwen2Model_t
+
 from pathlib import Path
 
 from .runtime import load_runtime
@@ -38,6 +44,7 @@ LIB_LLAISYS = load_shared_library()
 load_runtime(LIB_LLAISYS)
 load_tensor(LIB_LLAISYS)
 load_ops(LIB_LLAISYS)
+load_qwen2(LIB_LLAISYS)
 
 
 __all__ = [
