@@ -92,25 +92,23 @@ void linear(
         out->deviceId()
     );
 
-    switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::linear(
             out->data(), in->data(), weight->data(),
             bias == nullptr ? nullptr : bias->data(), out->dtype(),
             in->shape()[0], in->shape()[1], weight->shape()[0]);
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (out->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::linear(
             out->data(), in->data(), weight->data(),
             bias == nullptr ? nullptr : bias->data(), out->dtype(),
             in->shape()[0], in->shape()[1], weight->shape()[0]);
-#endif
-
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
 } // namespace llaisys::ops

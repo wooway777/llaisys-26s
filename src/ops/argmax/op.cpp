@@ -65,20 +65,19 @@ void argmax(tensor_t max_idx, tensor_t max_val, tensor_t vals) {
 
     core::context().setDevice(vals->deviceType(), vals->deviceId());
 
-    switch (vals->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (vals->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::argmax(
             max_idx->data(), max_val->data(), vals->data(), vals->dtype(), vals->numel());
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (vals->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::argmax(
             max_idx->data(), max_val->data(), vals->data(), vals->dtype(), vals->numel());
-#endif
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
 } // namespace llaisys::ops

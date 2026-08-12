@@ -112,25 +112,23 @@ void self_attention(
         attn_val->deviceId()
     );
 
-    switch (attn_val->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (attn_val->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::self_attention(
             attn_val->data(), q->data(), k->data(), v->data(), q->dtype(),
             q->shape()[0], k->shape()[0], q->shape()[1], k->shape()[1],
             q->shape()[2], v->shape()[2], scale);
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (attn_val->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::self_attention(
             attn_val->data(), q->data(), k->data(), v->data(), q->dtype(),
             q->shape()[0], k->shape()[0], q->shape()[1], k->shape()[1],
             q->shape()[2], v->shape()[2], scale);
-#endif
-
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
 } // namespace llaisys::ops

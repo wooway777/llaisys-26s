@@ -51,21 +51,19 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
         out->deviceType(),
         out->deviceId());
 
-    switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::swiglu(
             out->data(), gate->data(), up->data(), out->dtype(), out->numel());
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (out->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::swiglu(
             out->data(), gate->data(), up->data(), out->dtype(), out->numel());
-#endif
-
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
 } // namespace llaisys::ops

@@ -26,17 +26,16 @@ void rearrange(tensor_t out, tensor_t in) {
     }
 
     core::context().setDevice(out->deviceType(), out->deviceId());
-    switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::rearrange(out->data(), in->data(), bytes);
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (out->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::rearrange(out->data(), in->data(), bytes);
-#endif
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 } // namespace llaisys::ops

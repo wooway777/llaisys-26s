@@ -75,23 +75,21 @@ void rope(
         out->deviceType(),
         out->deviceId());
 
-    switch (out->deviceType()) {
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
+    if (out->deviceType() == LLAISYS_DEVICE_NVIDIA) {
         return nvidia::rope(
             out->data(), in->data(), pos_ids->data(), out->dtype(),
             in->shape()[0], in->shape()[1], in->shape()[2], theta);
+    }
 #endif
 #ifdef ENABLE_METAX_API
-    case LLAISYS_DEVICE_METAX:
+    if (out->deviceType() == LLAISYS_DEVICE_METAX) {
         return metax::rope(
             out->data(), in->data(), pos_ids->data(), out->dtype(),
             in->shape()[0], in->shape()[1], in->shape()[2], theta);
-#endif
-
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
 } // namespace llaisys::ops
