@@ -1,10 +1,5 @@
 # LLAISYS 作业报告
 
-> 提交 PR 到 [wooway777/llaisys-26s](https://github.com/wooway777/llaisys-26s)
-> 覆盖作业：作业1（Tensor）、作业2（CPU 算子）、作业3（LLM 推理）、作业4（CUDA × 2 平台：NVIDIA + 芯动 Iluvatar）
-
----
-
 ## 1. 概述
 
 本仓库实现了 LLAISYS 从零搭建 AI 系统的四个作业：
