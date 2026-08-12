@@ -18,6 +18,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- METAX --
+option("metax-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX GPU")
+option_end()
+
+if has_config("metax-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -102,6 +114,34 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+
+    if has_config("metax-gpu") then
+        add_deps("llaisys-ops-metax")
+
+        add_linkdirs("/opt/maca/lib")
+        add_rpathdirs("/opt/maca/lib")
+        add_links("mcruntime", "mcblas")
+
+        local mode = is_mode("debug") and "debug" or "release"
+        local metax_ops_lib = path.join(
+            os.projectdir(),
+            "build",
+            os.host(),
+            os.arch(),
+            mode,
+            "libllaisys-ops-metax.a"
+        )
+
+        add_shflags(
+            "-Wl,--whole-archive",
+            metax_ops_lib,
+            "-Wl,--no-whole-archive",
+            "-L/opt/maca/lib",
+            "-lmcblas",
+            "-lmcruntime",
+            {force = true}
+        )
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
