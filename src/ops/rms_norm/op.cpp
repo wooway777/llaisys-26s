@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/rms_norm_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/rms_norm_nvidia.hpp"
 #endif
 
@@ -35,6 +35,11 @@ void rms_norm(tensor_t out, tensor_t in, tensor_t weight, float eps) {
                              in->shape()[0], in->shape()[1], eps);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::rms_norm(out->data(), in->data(), weight->data(), out->dtype(),
+                                in->shape()[0], in->shape()[1], eps);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::rms_norm(out->data(), in->data(), weight->data(), out->dtype(),
                                 in->shape()[0], in->shape()[1], eps);
 #endif

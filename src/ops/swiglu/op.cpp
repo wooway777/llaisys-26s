@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/swiglu_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/swiglu_nvidia.hpp"
 #endif
 
@@ -24,6 +24,10 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
         return cpu::swiglu(out->data(), gate->data(), up->data(), out->dtype(), out->numel());
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::swiglu(out->data(), gate->data(), up->data(), out->dtype(), out->numel());
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::swiglu(out->data(), gate->data(), up->data(), out->dtype(), out->numel());
 #endif
     default:

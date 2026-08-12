@@ -22,7 +22,9 @@
       llaisysDeviceType_t device,
       int device_id)
       : _meta(meta), _device(device), _device_id(device_id) {
-      CHECK_ARGUMENT(device == LLAISYS_DEVICE_CPU || device == LLAISYS_DEVICE_NVIDIA,
+      CHECK_ARGUMENT(device == LLAISYS_DEVICE_CPU ||
+                         device == LLAISYS_DEVICE_NVIDIA ||
+                         device == LLAISYS_DEVICE_ILUVATAR,
                      "unsupported Qwen2 device");
       CHECK_ARGUMENT(meta.nh % meta.nkvh == 0,
                      "number of attention heads must divide KV heads");

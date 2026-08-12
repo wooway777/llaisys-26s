@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/self_attention_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/self_attention_nvidia.hpp"
 #endif
 
@@ -54,6 +54,11 @@ void self_attention(
                                    q_len, kv_len, n_heads, kv_heads, head_dim, value_dim, scale);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::self_attention(attn_val->data(), q->data(), k->data(), v->data(), attn_val->dtype(),
+                                      q_len, kv_len, n_heads, kv_heads, head_dim, value_dim, scale);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::self_attention(attn_val->data(), q->data(), k->data(), v->data(), attn_val->dtype(),
                                       q_len, kv_len, n_heads, kv_heads, head_dim, value_dim, scale);
 #endif

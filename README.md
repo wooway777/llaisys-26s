@@ -359,6 +359,16 @@ Modify your model codes to support CUDA inference.
 python test/test_infer.py --model [dir_path/to/model] --test --device nvidia
 ```
 
+Iluvatar CoreX uses the same CUDA-compatible kernels. Point Xmake's CUDA SDK
+setting at the CoreX installation when enabling the backend:
+
+```bash
+xmake f --iluvatar-gpu=y --cuda=/usr/local/corex
+xmake
+xmake install
+python test/test_runtime.py --device iluvatar
+```
+
 Commit and push your changes. You should see the auto tests for assignment #4 passed.
 
 ## Assignment Submission Requirements

@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/linear_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/linear_nvidia.hpp"
 #endif
 
@@ -52,6 +52,11 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
                            out->dtype(), rows, in_features, out_features);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::linear(out->data(), in->data(), weight->data(), bias == nullptr ? nullptr : bias->data(),
+                              out->dtype(), rows, in_features, out_features);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::linear(out->data(), in->data(), weight->data(), bias == nullptr ? nullptr : bias->data(),
                               out->dtype(), rows, in_features, out_features);
 #endif

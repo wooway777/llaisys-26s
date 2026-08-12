@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/embedding_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/embedding_nvidia.hpp"
 #endif
 
@@ -34,6 +34,11 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
                               index->shape()[0], weight->shape()[0], weight->shape()[1]);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::embedding(out->data(), index->data(), weight->data(), out->dtype(),
+                                 index->shape()[0], weight->shape()[0], weight->shape()[1]);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::embedding(out->data(), index->data(), weight->data(), out->dtype(),
                                  index->shape()[0], weight->shape()[0], weight->shape()[1]);
 #endif

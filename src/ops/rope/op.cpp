@@ -4,7 +4,7 @@
 #include "../../utils.hpp"
 
 #include "cpu/rope_cpu.hpp"
-#ifdef ENABLE_NVIDIA_API
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API)
 #include "nvidia/rope_nvidia.hpp"
 #endif
 
@@ -39,6 +39,11 @@ void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
                          in->shape()[0], in->shape()[1], in->shape()[2], theta);
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
+        return nvidia::rope(out->data(), in->data(), pos_ids->data(), out->dtype(),
+                            in->shape()[0], in->shape()[1], in->shape()[2], theta);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
         return nvidia::rope(out->data(), in->data(), pos_ids->data(), out->dtype(),
                             in->shape()[0], in->shape()[1], in->shape()[2], theta);
 #endif

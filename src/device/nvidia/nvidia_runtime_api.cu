@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace llaisys::device::nvidia {
+namespace llaisys::device::cuda_compat {
 
 namespace runtime_api {
 namespace {
@@ -109,4 +109,20 @@ static const LlaisysRuntimeAPI RUNTIME_API = {
 const LlaisysRuntimeAPI *getRuntimeAPI() {
     return &runtime_api::RUNTIME_API;
 }
+} // namespace llaisys::device::cuda_compat
+
+#ifdef ENABLE_NVIDIA_API
+namespace llaisys::device::nvidia {
+const LlaisysRuntimeAPI *getRuntimeAPI() {
+    return cuda_compat::getRuntimeAPI();
+}
 } // namespace llaisys::device::nvidia
+#endif
+
+#ifdef ENABLE_ILUVATAR_API
+namespace llaisys::device::iluvatar {
+const LlaisysRuntimeAPI *getRuntimeAPI() {
+    return cuda_compat::getRuntimeAPI();
+}
+} // namespace llaisys::device::iluvatar
+#endif
