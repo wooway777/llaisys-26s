@@ -8,6 +8,9 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/swiglu_nvidia.hpp"
 #endif
+#ifdef ENABLE_METAX_API
+#include "metax/swiglu_metax.hpp"
+#endif
 
 namespace llaisys::ops {
 void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
@@ -48,6 +51,16 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
             out->dtype(),
             out->numel(),
             llaisys::core::context().runtime().stream());
+#endif
+#ifdef ENABLE_METAX_API
+case LLAISYS_DEVICE_METAX:
+    return metax::swiglu(
+        out->data(),
+        gate->data(),
+        up->data(),
+        out->dtype(),
+        out->numel(),
+        llaisys::core::context().runtime().stream());
 #endif
 
     default:

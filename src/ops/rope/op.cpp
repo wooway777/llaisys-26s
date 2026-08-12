@@ -8,6 +8,9 @@
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/rope_nvidia.hpp"
 #endif
+#ifdef ENABLE_METAX_API
+#include "metax/rope_metax.hpp"
+#endif
 
 namespace llaisys::ops {
 void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
@@ -68,6 +71,19 @@ void rope(tensor_t out, tensor_t in, tensor_t pos_ids, float theta) {
             in->shape()[2],
             theta,
             llaisys::core::context().runtime().stream());
+#endif
+#ifdef ENABLE_METAX_API
+case LLAISYS_DEVICE_METAX:
+    return metax::rope(
+        out->data(),
+        in->data(),
+        pos_ids->data(),
+        out->dtype(),
+        in->shape()[0],
+        in->shape()[1],
+        in->shape()[2],
+        theta,
+        llaisys::core::context().runtime().stream());
 #endif
 
     default:
