@@ -1,56 +1,103 @@
 #include "../runtime_api.hpp"
 
+#include "cuda_check.hpp"
+
+#include <cuda_runtime.h>
+
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace llaisys::device::nvidia {
 
 namespace runtime_api {
+
 int getDeviceCount() {
-    TO_BE_IMPLEMENTED();
+    int count = 0;
+    CHECK_CUDA(cudaGetDeviceCount(&count));
+    return count;
 }
 
-void setDevice(int) {
-    TO_BE_IMPLEMENTED();
+void setDevice(int device_id) {
+    CHECK_CUDA(cudaSetDevice(device_id));
 }
 
 void deviceSynchronize() {
-    TO_BE_IMPLEMENTED();
+    CHECK_CUDA(cudaDeviceSynchronize());
 }
 
 llaisysStream_t createStream() {
-    TO_BE_IMPLEMENTED();
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    return reinterpret_cast<llaisysStream_t>(stream);
 }
 
 void destroyStream(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    if (stream == nullptr) {
+        return;
+    }
+    CHECK_CUDA(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream)));
 }
+
 void streamSynchronize(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    CHECK_CUDA(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
 }
 
 void *mallocDevice(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    CHECK_CUDA(cudaMalloc(&ptr, size));
+    return ptr;
 }
 
 void freeDevice(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    if (ptr == nullptr) {
+        return;
+    }
+    CHECK_CUDA(cudaFree(ptr));
 }
 
 void *mallocHost(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    CHECK_CUDA(cudaMallocHost(&ptr, size));
+    return ptr;
 }
 
 void freeHost(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    if (ptr == nullptr) {
+        return;
+    }
+    CHECK_CUDA(cudaFreeHost(ptr));
+}
+
+static cudaMemcpyKind to_cuda_kind(llaisysMemcpyKind_t kind) {
+    switch (kind) {
+    case LLAISYS_MEMCPY_H2H:
+        return cudaMemcpyHostToHost;
+    case LLAISYS_MEMCPY_H2D:
+        return cudaMemcpyHostToDevice;
+    case LLAISYS_MEMCPY_D2H:
+        return cudaMemcpyDeviceToHost;
+    case LLAISYS_MEMCPY_D2D:
+        return cudaMemcpyDeviceToDevice;
+    default:
+        throw std::invalid_argument("Invalid memcpy kind.");
+    }
 }
 
 void memcpySync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+    if (size == 0) {
+        return;
+    }
+    CHECK_CUDA(cudaMemcpy(dst, src, size, to_cuda_kind(kind)));
 }
 
-void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind,
+                 llaisysStream_t stream) {
+    if (size == 0) {
+        return;
+    }
+    CHECK_CUDA(cudaMemcpyAsync(dst, src, size, to_cuda_kind(kind),
+                               reinterpret_cast<cudaStream_t>(stream)));
 }
 
 static const LlaisysRuntimeAPI RUNTIME_API = {
