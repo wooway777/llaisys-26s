@@ -19,6 +19,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- ILUVATAR (Iluvatar CoreX / 天数智芯) --
+option("ilu-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for Iluvatar CoreX GPU")
+option_end()
+
+if has_config("ilu-gpu") then
+    add_defines("ENABLE_ILUVATAR_API")
+    includes("xmake/iluvatar.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -40,6 +52,9 @@ target("llaisys-device")
     add_deps("llaisys-device-cpu")
     if has_config("nv-gpu") then
         add_deps("llaisys-device-nvidia")
+    end
+    if has_config("ilu-gpu") then
+        add_deps("llaisys-device-iluvatar")
     end
 
     set_languages("cxx17")
@@ -90,6 +105,9 @@ target("llaisys-ops")
     if has_config("nv-gpu") then
         add_deps("llaisys-ops-nvidia")
     end
+    if has_config("ilu-gpu") then
+        add_deps("llaisys-ops-iluvatar")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -136,6 +154,12 @@ target("llaisys")
         add_syslinks("cudart")
         add_linkdirs("/usr/local/cuda/lib64")
         add_rpathdirs("/usr/local/cuda/lib64")
+    end
+    if has_config("ilu-gpu") then
+        add_syslinks("ixcudart")
+        local corex_home = os.getenv("COREX_HOME") or "/usr/local/corex"
+        add_linkdirs(corex_home .. "/lib")
+        add_rpathdirs(corex_home .. "/lib")
     end
     add_files("src/llaisys/*.cc")
     set_installdir(".")

@@ -9,6 +9,10 @@
 #include "nvidia/linear_nvidia.hpp"
 #endif
 
+#ifdef ENABLE_ILUVATAR_API
+#include "iluvatar/linear_iluvatar.hpp"
+#endif
+
 namespace llaisys::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
     CHECK_SAME_DEVICE(out, in, weight);
@@ -53,6 +57,11 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
     case LLAISYS_DEVICE_NVIDIA:
         return nvidia::linear(out->data(), in->data(), weight->data(), bias_data,
                               out->dtype(), M, K, N);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
+        return iluvatar::linear(out->data(), in->data(), weight->data(), bias_data,
+                                out->dtype(), M, K, N);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

@@ -9,6 +9,10 @@
 #include "nvidia/swiglu_nvidia.hpp"
 #endif
 
+#ifdef ENABLE_ILUVATAR_API
+#include "iluvatar/swiglu_iluvatar.hpp"
+#endif
+
 namespace llaisys::ops {
 void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
     CHECK_SAME_DEVICE(out, gate, up);
@@ -32,6 +36,10 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
 #ifdef ENABLE_NVIDIA_API
     case LLAISYS_DEVICE_NVIDIA:
         return nvidia::swiglu(out->data(), gate->data(), up->data(), out->dtype(), numel);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
+        return iluvatar::swiglu(out->data(), gate->data(), up->data(), out->dtype(), numel);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

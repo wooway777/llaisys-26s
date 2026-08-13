@@ -9,6 +9,10 @@
 #include "nvidia/self_attention_nvidia.hpp"
 #endif
 
+#ifdef ENABLE_ILUVATAR_API
+#include "iluvatar/self_attention_iluvatar.hpp"
+#endif
+
 namespace llaisys::ops {
 void self_attention(tensor_t attn_val, tensor_t q, tensor_t k, tensor_t v, float scale) {
     CHECK_SAME_DEVICE(attn_val, q, k, v);
@@ -54,6 +58,11 @@ void self_attention(tensor_t attn_val, tensor_t q, tensor_t k, tensor_t v, float
     case LLAISYS_DEVICE_NVIDIA:
         return nvidia::self_attention(attn_val->data(), q->data(), k->data(), v->data(),
                                       attn_val->dtype(), scale, qlen, kvlen, nh, nkvh, dk, dv);
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR:
+        return iluvatar::self_attention(attn_val->data(), q->data(), k->data(), v->data(),
+                                        attn_val->dtype(), scale, qlen, kvlen, nh, nkvh, dk, dv);
 #endif
     default:
         EXCEPTION_UNSUPPORTED_DEVICE;

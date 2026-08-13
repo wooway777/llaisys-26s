@@ -9,6 +9,10 @@
 #include "nvidia/embedding_nvidia.hpp"
 #endif
 
+#ifdef ENABLE_ILUVATAR_API
+#include "iluvatar/embedding_iluvatar.hpp"
+#endif
+
 namespace llaisys::ops {
 void embedding(tensor_t out, tensor_t index, tensor_t weight) {
     CHECK_SAME_DEVICE(out, index, weight);
@@ -70,6 +74,16 @@ void embedding(tensor_t out, tensor_t index, tensor_t weight) {
         return nvidia::embedding(out->data(), index->data(), weight->data(),
                                  index->dtype(), weight->dtype(),
                                  num_indices, num_embeddings, embedding_dim);
+    }
+#endif
+#ifdef ENABLE_ILUVATAR_API
+    case LLAISYS_DEVICE_ILUVATAR: {
+        size_t num_indices = index->numel();
+        size_t num_embeddings = weight->shape()[0];
+        size_t embedding_dim = weight->shape()[1];
+        return iluvatar::embedding(out->data(), index->data(), weight->data(),
+                                   index->dtype(), weight->dtype(),
+                                   num_indices, num_embeddings, embedding_dim);
     }
 #endif
     default:
