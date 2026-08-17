@@ -18,12 +18,25 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+option("metax-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for Metax MACA GPU")
+option_end()
+
+if has_config("metax-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    if not is_plat("windows") then
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
 
@@ -40,7 +53,9 @@ target("llaisys-device")
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    if not is_plat("windows") then
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
 
@@ -56,7 +71,9 @@ target("llaisys-core")
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    if not is_plat("windows") then
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
 
@@ -71,7 +88,9 @@ target("llaisys-tensor")
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    if not is_plat("windows") then
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
 
@@ -86,11 +105,30 @@ target("llaisys-ops")
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    if not is_plat("windows") then
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
         add_cxflags("-fPIC", "-Wno-unknown-pragmas")
     end
     
     add_files("src/ops/*/*.cpp")
+
+    on_install(function (target) end)
+target_end()
+
+target("llaisys-models")
+    set_kind("static")
+    add_deps("llaisys-ops")
+
+    set_languages("cxx17")
+    set_warnings("all", "error")
+    if is_plat("windows") then
+        add_defines("_CRT_SECURE_NO_WARNINGS")
+    else
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+    add_files("src/models/*/*.cpp")
 
     on_install(function (target) end)
 target_end()
@@ -102,11 +140,17 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    add_deps("llaisys-models")
 
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")
     set_installdir(".")
+
+    if has_config("nv-gpu") then
+        add_links("cudart", "cudadevrt")
+        add_ldflags("-L/usr/local/cuda/lib64")
+    end
 
     
     after_install(function (target)
