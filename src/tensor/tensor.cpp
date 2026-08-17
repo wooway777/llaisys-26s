@@ -3,10 +3,151 @@
 #include "../utils.hpp"
 
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 namespace llaisys {
+
+namespace {
+
+size_t shapeNumel(const std::vector<size_t> &shape) {
+    size_t numel = 1;
+    for (const auto dim : shape) {
+        CHECK_ARGUMENT(dim == 0 || numel <= std::numeric_limits<size_t>::max() / dim,
+                       "tensor shape is too large");
+        numel *= dim;
+    }
+    return numel;
+}
+
+std::vector<ptrdiff_t> contiguousStrides(const std::vector<size_t> &shape) {
+    std::vector<ptrdiff_t> strides(shape.size());
+    size_t stride = 1;
+    for (size_t i = shape.size(); i > 0; --i) {
+        CHECK_ARGUMENT(stride <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
+                       "tensor stride is too large");
+        strides[i - 1] = static_cast<ptrdiff_t>(stride);
+        const auto dim = shape[i - 1];
+        CHECK_ARGUMENT(dim == 0 || stride <= std::numeric_limits<size_t>::max() / dim,
+                       "tensor shape is too large");
+        stride *= dim;
+    }
+    return strides;
+}
+
+bool isContiguousLayout(const std::vector<size_t> &shape,
+                        const std::vector<ptrdiff_t> &strides) {
+    if (shape.size() != strides.size()) {
+        return false;
+    }
+    if (shapeNumel(shape) == 0) {
+        return true;
+    }
+
+    size_t expected_stride = 1;
+    for (size_t i = shape.size(); i > 0; --i) {
+        const auto dim = shape[i - 1];
+        if (dim != 1) {
+            if (strides[i - 1] < 0
+                || static_cast<size_t>(strides[i - 1]) != expected_stride) {
+                return false;
+            }
+            CHECK_ARGUMENT(expected_stride <= std::numeric_limits<size_t>::max() / dim,
+                           "tensor shape is too large");
+            expected_stride *= dim;
+        }
+    }
+    return true;
+}
+
+// Infer strides for a metadata-only view. The algorithm groups adjacent old
+// dimensions into contiguous chunks, then maps complete chunks to the new
+// shape. Splitting or merging across a gap in the old layout is rejected.
+std::optional<std::vector<ptrdiff_t>> computeViewStrides(
+    const std::vector<size_t> &old_shape,
+    const std::vector<ptrdiff_t> &old_strides,
+    const std::vector<size_t> &new_shape) {
+    if (old_shape.size() != old_strides.size()
+        || shapeNumel(old_shape) != shapeNumel(new_shape)) {
+        return std::nullopt;
+    }
+
+    const size_t numel = shapeNumel(old_shape);
+    if (numel == 0) {
+        if (!isContiguousLayout(old_shape, old_strides)) {
+            return std::nullopt;
+        }
+        return contiguousStrides(new_shape);
+    }
+    if (old_shape.empty()) {
+        return contiguousStrides(new_shape);
+    }
+    for (const auto stride : old_strides) {
+        if (stride < 0) {
+            return std::nullopt;
+        }
+    }
+
+    std::vector<ptrdiff_t> new_strides(new_shape.size());
+    ptrdiff_t view_dim = static_cast<ptrdiff_t>(new_shape.size()) - 1;
+    size_t chunk_base_stride = static_cast<size_t>(old_strides.back());
+    size_t tensor_numel = 1;
+    size_t view_numel = 1;
+
+    for (size_t tensor_dim = old_shape.size(); tensor_dim > 0; --tensor_dim) {
+        const size_t current_dim = tensor_dim - 1;
+        CHECK_ARGUMENT(old_shape[current_dim] == 0
+                           || tensor_numel <= std::numeric_limits<size_t>::max()
+                                                  / old_shape[current_dim],
+                       "tensor shape is too large");
+        tensor_numel *= old_shape[current_dim];
+
+        const bool chunk_ends = current_dim == 0
+            || (old_shape[current_dim - 1] != 1
+                && (chunk_base_stride > std::numeric_limits<size_t>::max() / tensor_numel
+                    || static_cast<size_t>(old_strides[current_dim - 1])
+                        != tensor_numel * chunk_base_stride));
+        if (!chunk_ends) {
+            continue;
+        }
+
+        while (view_dim >= 0
+               && (view_numel < tensor_numel
+                   || new_shape[static_cast<size_t>(view_dim)] == 1)) {
+            CHECK_ARGUMENT(chunk_base_stride == 0
+                               || view_numel
+                                      <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max())
+                                             / chunk_base_stride,
+                           "tensor stride is too large");
+            new_strides[static_cast<size_t>(view_dim)] =
+                static_cast<ptrdiff_t>(view_numel * chunk_base_stride);
+            const auto dim = new_shape[static_cast<size_t>(view_dim)];
+            CHECK_ARGUMENT(dim == 0 || view_numel <= std::numeric_limits<size_t>::max() / dim,
+                           "tensor shape is too large");
+            view_numel *= dim;
+            --view_dim;
+        }
+
+        if (view_numel != tensor_numel) {
+            return std::nullopt;
+        }
+        if (current_dim > 0) {
+            chunk_base_stride = static_cast<size_t>(old_strides[current_dim - 1]);
+            tensor_numel = 1;
+            view_numel = 1;
+        }
+    }
+
+    if (view_dim != -1) {
+        return std::nullopt;
+    }
+    return new_strides;
+}
+
+} // namespace
 
 Tensor::Tensor(TensorMeta meta, core::storage_t storage, size_t offset)
     : _meta(std::move(meta)), _storage(std::move(storage)), _offset(offset) {}
@@ -164,42 +305,166 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    TO_BE_IMPLEMENTED();
-    return true;
+    return isContiguousLayout(_meta.shape, _meta.strides);
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(order.size() == ndim(), "permutation rank must match tensor rank");
+
+    std::vector<bool> seen(ndim(), false);
+    TensorMeta meta{dtype(), std::vector<size_t>(ndim()), std::vector<ptrdiff_t>(ndim())};
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto dim = order[i];
+        CHECK_ARGUMENT(dim < ndim(), "permutation dimension is out of range");
+        CHECK_ARGUMENT(!seen[dim], "permutation dimensions must be unique");
+        seen[dim] = true;
+        meta.shape[i] = _meta.shape[dim];
+        meta.strides[i] = _meta.strides[dim];
+    }
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
 }
 
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    auto strides = computeViewStrides(_meta.shape, _meta.strides, shape);
+    CHECK_ARGUMENT(strides.has_value(),
+                   "view shape is incompatible with the tensor's size and strides");
+
+    TensorMeta meta{dtype(), shape, std::move(*strides)};
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(dim < ndim(), "slice dimension is out of range");
+    CHECK_ARGUMENT(start <= end, "slice start must not exceed slice end");
+    CHECK_ARGUMENT(end <= _meta.shape[dim], "slice end is out of range");
+    CHECK_ARGUMENT(_meta.strides[dim] >= 0, "negative strides are not supported");
+
+    const size_t stride = static_cast<size_t>(_meta.strides[dim]);
+    CHECK_ARGUMENT(start == 0 || stride <= std::numeric_limits<size_t>::max() / start,
+                   "slice offset is too large");
+    const size_t element_offset = start * stride;
+    CHECK_ARGUMENT(element_offset == 0
+                       || elementSize() <= std::numeric_limits<size_t>::max() / element_offset,
+                   "slice offset is too large");
+    const size_t byte_offset = element_offset * elementSize();
+    CHECK_ARGUMENT(_offset <= std::numeric_limits<size_t>::max() - byte_offset,
+                   "slice offset is too large");
+
+    TensorMeta meta = _meta;
+    meta.shape[dim] = end - start;
+    return std::shared_ptr<Tensor>(
+        new Tensor(std::move(meta), _storage, _offset + byte_offset));
 }
 
 void Tensor::load(const void *src_) {
-    TO_BE_IMPLEMENTED();
+    CHECK_ARGUMENT(src_ != nullptr || numel() == 0, "load source must not be null");
+    CHECK_ARGUMENT(isContiguous(), "load requires a contiguous destination tensor");
+    CHECK_ARGUMENT(numel() == 0
+                       || elementSize() <= std::numeric_limits<size_t>::max() / numel(),
+                   "tensor byte size is too large");
+
+    const size_t size = numel() * elementSize();
+    if (size == 0) {
+        return;
+    }
+    if (_storage->isHost()) {
+        std::memcpy(data(), src_, size);
+        return;
+    }
+
+    core::context().setDevice(deviceType(), deviceId());
+    core::context().runtime().api()->memcpy_sync(
+        data(), src_, size, LLAISYS_MEMCPY_H2D);
 }
 
 tensor_t Tensor::contiguous() const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (isContiguous()) {
+        return std::shared_ptr<Tensor>(new Tensor(_meta, _storage, _offset));
+    }
+
+    auto result = Tensor::create(shape(), dtype(), deviceType(), deviceId());
+    if (numel() == 0) {
+        return result;
+    }
+
+    const size_t element_size = elementSize();
+    const bool cpu = deviceType() == LLAISYS_DEVICE_CPU;
+    const LlaisysRuntimeAPI *api = nullptr;
+    if (!cpu) {
+        core::context().setDevice(deviceType(), deviceId());
+        api = core::context().runtime().api();
+    }
+
+    std::function<void(size_t, size_t, size_t)> copy;
+    copy = [&](size_t dim, size_t source_index, size_t destination_index) {
+        if (dim == ndim()) {
+            auto *destination = result->data() + destination_index * element_size;
+            const auto *source = data() + source_index * element_size;
+            if (cpu) {
+                std::memcpy(destination, source, element_size);
+            } else {
+                api->memcpy_sync(destination, source, element_size, LLAISYS_MEMCPY_D2D);
+            }
+            return;
+        }
+
+        for (size_t i = 0; i < shape()[dim]; ++i) {
+            copy(dim + 1,
+                 source_index + i * static_cast<size_t>(strides()[dim]),
+                 destination_index + i * static_cast<size_t>(result->strides()[dim]));
+        }
+    };
+    copy(0, 0, 0);
+    return result;
 }
 
 tensor_t Tensor::reshape(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(shapeNumel(shape) == numel(),
+                   "reshape shape does not match number of elements");
+    if (computeViewStrides(_meta.shape, _meta.strides, shape).has_value()) {
+        return view(shape);
+    }
+    return contiguous()->view(shape);
 }
 
 tensor_t Tensor::to(llaisysDeviceType_t device_type, int device) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (!isContiguous()) {
+        return contiguous()->to(device_type, device);
+    }
+
+    if (device < 0) {
+        device = device_type == LLAISYS_DEVICE_CPU ? 0 : deviceId();
+    }
+    CHECK_ARGUMENT(device >= 0, "target device ID must be non-negative");
+
+    if (deviceType() == device_type && deviceId() == device) {
+        return std::shared_ptr<Tensor>(new Tensor(_meta, _storage, _offset));
+    }
+
+    // Select the target before allocation. In particular, this prevents a
+    // CPU result requested from an active GPU context from being tagged as a
+    // GPU-owned pinned-host allocation.
+    core::context().setDevice(device_type, device);
+    auto result = Tensor::create(shape(), dtype(), device_type, device);
+    const size_t bytes = numel() * elementSize();
+    if (bytes == 0) {
+        return result;
+    }
+
+    if (deviceType() == LLAISYS_DEVICE_CPU) {
+        core::context().setDevice(device_type, device);
+        core::context().runtime().api()->memcpy_sync(
+            result->data(), data(), bytes, LLAISYS_MEMCPY_H2D);
+    } else if (device_type == LLAISYS_DEVICE_CPU) {
+        core::context().setDevice(deviceType(), deviceId());
+        core::context().runtime().api()->memcpy_sync(
+            result->data(), data(), bytes, LLAISYS_MEMCPY_D2H);
+    } else {
+        core::context().setDevice(device_type, device);
+        core::context().runtime().api()->memcpy_sync(
+            result->data(), data(), bytes, LLAISYS_MEMCPY_D2D);
+    }
+    return result;
 }
 
 } // namespace llaisys
