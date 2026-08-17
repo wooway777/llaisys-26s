@@ -1,4 +1,5 @@
 import ctypes
+from ctypes import Structure, POINTER, c_size_t, c_float, c_int64
 from enum import IntEnum
 
 
@@ -52,6 +53,46 @@ llaisysMemcpyKind_t = ctypes.c_int
 # Stream type (opaque pointer)
 llaisysStream_t = ctypes.c_void_p
 
+# Opaque tensor handle (same as llaisysTensor_t in tensor.py; redefined here
+# to avoid a circular import)
+llaisysTensor_t = ctypes.c_void_p
+
+class LlaisysQwen2Meta(Structure):
+    _fields_ = [
+        ("dtype",     llaisysDataType_t),
+        ("nlayer",    c_size_t),
+        ("hs",        c_size_t),
+        ("nh",        c_size_t),
+        ("nkvh",      c_size_t),
+        ("dh",        c_size_t),
+        ("di",        c_size_t),
+        ("maxseq",    c_size_t),
+        ("voc",       c_size_t),
+        ("epsilon",   c_float),
+        ("theta",     c_float),
+        ("end_token", c_int64),
+    ]
+
+class LlaisysQwen2Weights(Structure):
+    _fields_ = [
+        ("in_embed",   llaisysTensor_t),           # 单个句柄
+        ("out_embed",  llaisysTensor_t),
+        ("out_norm_w", llaisysTensor_t),
+        ("attn_norm_w", POINTER(llaisysTensor_t)), # 指针数组
+        ("attn_q_w",    POINTER(llaisysTensor_t)),
+        ("attn_q_b",    POINTER(llaisysTensor_t)),
+        ("attn_k_w",    POINTER(llaisysTensor_t)),
+        ("attn_k_b",    POINTER(llaisysTensor_t)),
+        ("attn_v_w",    POINTER(llaisysTensor_t)),
+        ("attn_v_b",    POINTER(llaisysTensor_t)),
+        ("attn_o_w",    POINTER(llaisysTensor_t)),
+        ("mlp_norm_w",  POINTER(llaisysTensor_t)),
+        ("mlp_gate_w",  POINTER(llaisysTensor_t)),
+        ("mlp_up_w",    POINTER(llaisysTensor_t)),
+        ("mlp_down_w",  POINTER(llaisysTensor_t)),
+    ]
+
+
 __all__ = [
     "llaisysDeviceType_t",
     "DeviceType",
@@ -59,5 +100,7 @@ __all__ = [
     "DataType",
     "llaisysMemcpyKind_t",
     "MemcpyKind",
-    "llaisysStream_t",
+    "llaisysStream_t",  
+    "LlaisysQwen2Meta",
+    "LlaisysQwen2Weights",
 ]

@@ -29,7 +29,16 @@ __C {
         llaisysTensor_t *mlp_down_w;
     };
 
-    struct LlaisysQwen2Model;
+    struct LlaisysQwen2Model{
+        struct LlaisysQwen2Meta * meta_ptr;
+        struct LlaisysQwen2Weights * weights_ptr;
+        llaisysDeviceType_t device_type;
+        int *device_ids;
+        int ndevice;
+        int kv_cache_size;
+        llaisysTensor_t k_cache;
+        llaisysTensor_t v_cache;
+    };
 
     __export struct LlaisysQwen2Model *llaisysQwen2ModelCreate(const LlaisysQwen2Meta *meta, llaisysDeviceType_t device, int *device_ids, int ndevice);
 
