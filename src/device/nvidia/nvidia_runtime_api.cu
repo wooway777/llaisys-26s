@@ -1,56 +1,106 @@
 #include "../runtime_api.hpp"
 
-#include <cstdlib>
-#include <cstring>
+#include <cuda_runtime.h>
 
 namespace llaisys::device::nvidia {
 
 namespace runtime_api {
-int getDeviceCount() {
-    TO_BE_IMPLEMENTED();
+
+static void checkCuda(cudaError_t err) {
+    ASSERT(err == cudaSuccess, cudaGetErrorString(err));
 }
 
-void setDevice(int) {
-    TO_BE_IMPLEMENTED();
+static cudaMemcpyKind toCudaMemcpyKind(llaisysMemcpyKind_t kind) {
+    switch (kind) {
+    case LLAISYS_MEMCPY_H2H:
+        return cudaMemcpyHostToHost;
+    case LLAISYS_MEMCPY_H2D:
+        return cudaMemcpyHostToDevice;
+    case LLAISYS_MEMCPY_D2H:
+        return cudaMemcpyDeviceToHost;
+    case LLAISYS_MEMCPY_D2D:
+        return cudaMemcpyDeviceToDevice;
+    default:
+        ASSERT(false, "Unsupported memcpy kind.");
+        return cudaMemcpyDefault;
+    }
+}
+
+int getDeviceCount() {
+    int count = 0;
+    checkCuda(cudaGetDeviceCount(&count));
+    return count;
+}
+
+void setDevice(int device) {
+    checkCuda(cudaSetDevice(device));
 }
 
 void deviceSynchronize() {
-    TO_BE_IMPLEMENTED();
+    checkCuda(cudaDeviceSynchronize());
 }
 
 llaisysStream_t createStream() {
-    TO_BE_IMPLEMENTED();
+    cudaStream_t stream = nullptr;
+    checkCuda(cudaStreamCreate(&stream));
+    return reinterpret_cast<llaisysStream_t>(stream);
 }
 
 void destroyStream(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    cudaError_t err =
+        cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream));
+
+    // During process shutdown another CUDA user (for example PyTorch)
+    // may unload the CUDA runtime before our thread-local Context is
+    // destroyed. At that point stream cleanup can no longer be executed.
+    if (err == cudaErrorCudartUnloading) {
+        return;
+    }
+
+    checkCuda(err);
 }
+
 void streamSynchronize(llaisysStream_t stream) {
-    TO_BE_IMPLEMENTED();
+    checkCuda(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
 }
 
 void *mallocDevice(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    checkCuda(cudaMalloc(&ptr, size));
+    return ptr;
 }
 
 void freeDevice(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    checkCuda(cudaFree(ptr));
 }
 
 void *mallocHost(size_t size) {
-    TO_BE_IMPLEMENTED();
+    void *ptr = nullptr;
+    checkCuda(cudaMallocHost(&ptr, size));
+    return ptr;
 }
 
 void freeHost(void *ptr) {
-    TO_BE_IMPLEMENTED();
+    checkCuda(cudaFreeHost(ptr));
 }
 
 void memcpySync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+    checkCuda(cudaMemcpy(dst, src, size, toCudaMemcpyKind(kind)));
 }
 
-void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
-    TO_BE_IMPLEMENTED();
+void memcpyAsync(
+    void *dst,
+    const void *src,
+    size_t size,
+    llaisysMemcpyKind_t kind,
+    llaisysStream_t stream) {
+
+    checkCuda(cudaMemcpyAsync(
+        dst,
+        src,
+        size,
+        toCudaMemcpyKind(kind),
+        reinterpret_cast<cudaStream_t>(stream)));
 }
 
 static const LlaisysRuntimeAPI RUNTIME_API = {
@@ -72,4 +122,5 @@ static const LlaisysRuntimeAPI RUNTIME_API = {
 const LlaisysRuntimeAPI *getRuntimeAPI() {
     return &runtime_api::RUNTIME_API;
 }
+
 } // namespace llaisys::device::nvidia
