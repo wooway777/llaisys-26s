@@ -13,9 +13,24 @@ option("nv-gpu")
     set_description("Whether to compile implementations for Nvidia GPU")
 option_end()
 
+-- MetaX (MACA) — second CUDA-like platform for assignment #4, enabled via
+-- `xmake f --mx-gpu=y --cuda=<sdk>`. Reuses the NVIDIA CUDA sources through
+-- the cu-bridge CUDA-compatible compiler (cucc), see xmake/maca.lua.
+-- Mutual exclusive with nv-gpu: both select the same ENABLE_NVIDIA_API code.
+option("mx-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile for MetaX (MACA) GPUs via the CUDA-compatible cu-bridge (second CUDA platform)")
+option_end()
+
 if has_config("nv-gpu") then
     add_defines("ENABLE_NVIDIA_API")
     includes("xmake/nvidia.lua")
+end
+
+if has_config("mx-gpu") then
+    add_defines("ENABLE_NVIDIA_API")
+    includes("xmake/maca.lua")
 end
 
 target("llaisys-utils")
@@ -37,6 +52,12 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_deps("llaisys-device-maca")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +104,12 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_deps("llaisys-ops-maca")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -106,6 +133,7 @@ target("llaisys")
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")
+    add_files("src/llaisys/models/*.cc")
     set_installdir(".")
 
     
@@ -117,6 +145,10 @@ target("llaisys")
         end
         if is_plat("linux") then
             os.cp("lib/*.so", "python/llaisys/libllaisys/")
+        end
+        -- python/llaisys/libllaisys/__init__.py loads "llaisys.dylib" (no lib prefix)
+        if is_plat("macosx") then
+            os.cp("lib/libllaisys.dylib", "python/llaisys/libllaisys/llaisys.dylib")
         end
     end)
 target_end()
