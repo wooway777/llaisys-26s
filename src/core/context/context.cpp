@@ -13,34 +13,30 @@ Context::Context() {
     device_typs.push_back(LLAISYS_DEVICE_CPU);
 
     // Create runtimes for each device type.
-    // Activate the first available device. If no other device is available, activate CPU runtime.
     for (auto device_type : device_typs) {
         const LlaisysRuntimeAPI *api_ = llaisysGetRuntimeAPI(device_type);
         int device_count = api_->get_device_count();
-        std::vector<Runtime *> runtimes_(device_count);
-        for (int device_id = 0; device_id < device_count; device_id++) {
-
+        std::vector<Runtime *> runtimes_(device_count, nullptr);
+        // 只预创建0号设备，其余延后初始化
+        if (device_count > 0) {
+            runtimes_[0] = new Runtime(device_type, 0);
+            runtimes_[0]->_activate();
             if (_current_runtime == nullptr) {
-                auto runtime = new Runtime(device_type, device_id);
-                runtime->_activate();
-                runtimes_[device_id] = runtime;
-                _current_runtime = runtime;
+                _current_runtime = runtimes_[0];
             }
         }
-        _runtime_map[device_type] = runtimes_;
+        _runtime_map[device_type] = std::move(runtimes_);
     }
 }
 
 Context::~Context() {
-    // Destroy current runtime first.
-    delete _current_runtime;
-
-    for (auto &runtime_entry : _runtime_map) {
-        std::vector<Runtime *> runtimes = runtime_entry.second;
-        for (auto runtime : runtimes) {
-            if (runtime != nullptr && runtime != _current_runtime) {
-                runtime->_activate();
-                delete runtime;
+    // Destroy all runtimes
+    for (auto &entry : _runtime_map) {
+        auto &runtimes = entry.second;
+        for (Runtime *rt : runtimes) {
+            if (rt != nullptr) {
+                rt->_deactivate();
+                delete rt;
             }
         }
         runtimes.clear();
@@ -50,19 +46,30 @@ Context::~Context() {
 }
 
 void Context::setDevice(llaisysDeviceType_t device_type, int device_id) {
-    // If doest not match the current runtime.
-    if (_current_runtime == nullptr || _current_runtime->deviceType() != device_type || _current_runtime->deviceId() != device_id) {
-        auto runtimes = _runtime_map[device_type];
-        CHECK_ARGUMENT((size_t)device_id < runtimes.size() && device_id >= 0, "invalid device id");
-        if (_current_runtime != nullptr) {
-            _current_runtime->_deactivate();
-        }
-        if (runtimes[device_id] == nullptr) {
-            runtimes[device_id] = new Runtime(device_type, device_id);
-        }
-        runtimes[device_id]->_activate();
-        _current_runtime = runtimes[device_id];
+    // 改用引用，不拷贝vector
+    auto &runtimes = _runtime_map[device_type];
+    CHECK_ARGUMENT(device_id >= 0 && (size_t)device_id < runtimes.size(), "invalid device id");
+
+    // 已有当前设备，直接返回
+    if (_current_runtime != nullptr
+        && _current_runtime->deviceType() == device_type
+        && _current_runtime->deviceId() == device_id) {
+        return;
     }
+
+    // 停用旧runtime
+    if (_current_runtime != nullptr) {
+        _current_runtime->_deactivate();
+    }
+
+    // 当前设备未初始化，则新建
+    if (runtimes[device_id] == nullptr) {
+        runtimes[device_id] = new Runtime(device_type, device_id);
+    }
+
+    // 激活并更新当前runtime
+    runtimes[device_id]->_activate();
+    _current_runtime = runtimes[device_id];
 }
 
 Runtime &Context::runtime() {
