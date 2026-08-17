@@ -1,0 +1,45 @@
+#include "embedding_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+#include "../../../utils.hpp"
+
+#include <cstdint>
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+template <typename T>
+__global__ void embeddingKernel(T *out, const int64_t *indices, const T *weight,
+                                size_t count, size_t embedding_dim) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const size_t row = i / embedding_dim;
+        const size_t col = i % embedding_dim;
+        out[i] = weight[static_cast<size_t>(indices[row]) * embedding_dim + col];
+    }
+}
+
+template <typename T>
+void launch(std::byte *out, const std::byte *indices, const std::byte *weight,
+            size_t nindex, size_t embedding_dim, mcStream_t stream) {
+    const size_t count = nindex * embedding_dim;
+    if (count == 0) return;
+    constexpr unsigned int block_size = 256;
+    embeddingKernel<<<detail::gridSize(count, block_size), block_size, 0, stream>>>(
+        reinterpret_cast<T *>(out), reinterpret_cast<const int64_t *>(indices),
+        reinterpret_cast<const T *>(weight), count, embedding_dim);
+    detail::checkLaunch("MetaX embedding kernel launch failed");
+}
+} // namespace
+
+void embedding(std::byte *out, const std::byte *indices, const std::byte *weight,
+               llaisysDataType_t type, size_t nindex, size_t embedding_dim,
+               llaisysStream_t stream) {
+    const auto s = detail::stream(stream);
+    switch (type) {
+    case LLAISYS_DTYPE_F32: return launch<float>(out, indices, weight, nindex, embedding_dim, s);
+    case LLAISYS_DTYPE_F16: return launch<__half>(out, indices, weight, nindex, embedding_dim, s);
+    case LLAISYS_DTYPE_BF16: return launch<detail::bfloat16>(out, indices, weight, nindex, embedding_dim, s);
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+} // namespace llaisys::ops::metax

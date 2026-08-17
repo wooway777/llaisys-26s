@@ -1,0 +1,39 @@
+#include "swiglu_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+#include "../../../utils.hpp"
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+template <typename T>
+__global__ void swigluKernel(T *out, const T *gate, const T *up, size_t count) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const float g = detail::toFloat(gate[i]);
+        out[i] = detail::fromFloat<T>(detail::toFloat(up[i]) * g / (1.0f + expf(-g)));
+    }
+}
+
+template <typename T>
+void launch(std::byte *out, const std::byte *gate, const std::byte *up,
+            size_t count, mcStream_t stream) {
+    if (count == 0) return;
+    constexpr unsigned int block_size = 256;
+    swigluKernel<<<detail::gridSize(count, block_size), block_size, 0, stream>>>(
+        reinterpret_cast<T *>(out), reinterpret_cast<const T *>(gate),
+        reinterpret_cast<const T *>(up), count);
+    detail::checkLaunch("MetaX swiglu kernel launch failed");
+}
+} // namespace
+
+void swiglu(std::byte *out, const std::byte *gate, const std::byte *up,
+            llaisysDataType_t type, size_t count, llaisysStream_t stream) {
+    const auto s = detail::stream(stream);
+    switch (type) {
+    case LLAISYS_DTYPE_F32: return launch<float>(out, gate, up, count, s);
+    case LLAISYS_DTYPE_F16: return launch<__half>(out, gate, up, count, s);
+    case LLAISYS_DTYPE_BF16: return launch<detail::bfloat16>(out, gate, up, count, s);
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+} // namespace llaisys::ops::metax

@@ -1,0 +1,38 @@
+#include "add_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+#include "../../../utils.hpp"
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+template <typename T>
+__global__ void addKernel(T *c, const T *a, const T *b, size_t count) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        c[i] = detail::fromFloat<T>(detail::toFloat(a[i]) + detail::toFloat(b[i]));
+    }
+}
+
+template <typename T>
+void launch(std::byte *c, const std::byte *a, const std::byte *b,
+            size_t count, mcStream_t stream) {
+    if (count == 0) return;
+    constexpr unsigned int block_size = 256;
+    addKernel<<<detail::gridSize(count, block_size), block_size, 0, stream>>>(
+        reinterpret_cast<T *>(c), reinterpret_cast<const T *>(a),
+        reinterpret_cast<const T *>(b), count);
+    detail::checkLaunch("MetaX add kernel launch failed");
+}
+} // namespace
+
+void add(std::byte *c, const std::byte *a, const std::byte *b,
+         llaisysDataType_t type, size_t count, llaisysStream_t stream) {
+    const auto s = detail::stream(stream);
+    switch (type) {
+    case LLAISYS_DTYPE_F32: return launch<float>(c, a, b, count, s);
+    case LLAISYS_DTYPE_F16: return launch<__half>(c, a, b, count, s);
+    case LLAISYS_DTYPE_BF16: return launch<detail::bfloat16>(c, a, b, count, s);
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+} // namespace llaisys::ops::metax

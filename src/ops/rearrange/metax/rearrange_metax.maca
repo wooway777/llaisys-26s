@@ -1,0 +1,68 @@
+#include "rearrange_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+__global__ void rearrangeKernel(unsigned char *out, const unsigned char *in,
+                                const size_t *shape, const ptrdiff_t *out_strides,
+                                const ptrdiff_t *in_strides, size_t ndim,
+                                size_t element_size, size_t count) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    size_t logical_index = index;
+    ptrdiff_t out_offset = 0;
+    ptrdiff_t in_offset = 0;
+    for (size_t dim = ndim; dim > 0; --dim) {
+        const size_t axis = dim - 1;
+        const size_t coordinate = logical_index % shape[axis];
+        logical_index /= shape[axis];
+        out_offset += static_cast<ptrdiff_t>(coordinate) * out_strides[axis];
+        in_offset += static_cast<ptrdiff_t>(coordinate) * in_strides[axis];
+    }
+    unsigned char *out_element = out + out_offset * static_cast<ptrdiff_t>(element_size);
+    const unsigned char *in_element = in + in_offset * static_cast<ptrdiff_t>(element_size);
+    for (size_t byte = 0; byte < element_size; ++byte) out_element[byte] = in_element[byte];
+}
+} // namespace
+
+void rearrange(std::byte *out, const std::byte *in,
+               const size_t *shape, const ptrdiff_t *out_strides,
+               const ptrdiff_t *in_strides, size_t ndim,
+               size_t element_size, size_t count, llaisysStream_t stream) {
+    if (count == 0) return;
+    const auto s = detail::stream(stream);
+    if (ndim == 0) {
+        detail::check(mcMemcpyAsync(out, in, element_size, mcMemcpyDeviceToDevice, s),
+                      "MetaX rearrange scalar copy failed");
+        return;
+    }
+    const size_t shape_bytes = ndim * sizeof(size_t);
+    const size_t strides_bytes = ndim * sizeof(ptrdiff_t);
+    unsigned char *layout = nullptr;
+    detail::check(mcMalloc(reinterpret_cast<void **>(&layout), shape_bytes + 2 * strides_bytes),
+                  "MetaX rearrange layout allocation failed");
+    auto *device_shape = reinterpret_cast<size_t *>(layout);
+    auto *device_out_strides = reinterpret_cast<ptrdiff_t *>(layout + shape_bytes);
+    auto *device_in_strides = reinterpret_cast<ptrdiff_t *>(layout + shape_bytes + strides_bytes);
+    try {
+        detail::check(mcMemcpyAsync(device_shape, shape, shape_bytes, mcMemcpyHostToDevice, s),
+                      "MetaX rearrange shape copy failed");
+        detail::check(mcMemcpyAsync(device_out_strides, out_strides, strides_bytes,
+                                    mcMemcpyHostToDevice, s),
+                      "MetaX rearrange output strides copy failed");
+        detail::check(mcMemcpyAsync(device_in_strides, in_strides, strides_bytes,
+                                    mcMemcpyHostToDevice, s),
+                      "MetaX rearrange input strides copy failed");
+        constexpr unsigned int block_size = 256;
+        rearrangeKernel<<<detail::gridSize(count, block_size), block_size, 0, s>>>(
+            reinterpret_cast<unsigned char *>(out), reinterpret_cast<const unsigned char *>(in),
+            device_shape, device_out_strides, device_in_strides, ndim, element_size, count);
+        detail::checkLaunch("MetaX rearrange kernel launch failed");
+    } catch (...) {
+        mcFree(layout);
+        throw;
+    }
+    detail::check(mcFree(layout), "MetaX rearrange layout free failed");
+}
+} // namespace llaisys::ops::metax

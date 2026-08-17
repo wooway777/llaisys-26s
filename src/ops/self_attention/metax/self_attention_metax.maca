@@ -1,0 +1,141 @@
+#include "self_attention_metax.hpp"
+#include "../../metax/metax_kernel_common.hpp"
+#include "../../../utils.hpp"
+
+namespace llaisys::ops::metax {
+namespace detail = llaisys::device::metax::detail;
+namespace {
+template <typename T>
+__global__ void attentionScoresKernel(float *scores, const T *q, const T *k,
+                                      float scale, size_t seqlen, size_t nhead,
+                                      size_t total_len, size_t nkvhead, size_t dim) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = seqlen * nhead * total_len;
+    if (index >= count) return;
+    const size_t key_pos = index % total_len;
+    const size_t row = index / total_len;
+    const size_t head = row % nhead;
+    const size_t token = row / nhead;
+    const size_t kv_head = head / (nhead / nkvhead);
+    const size_t current_pos = total_len - seqlen + token;
+    if (key_pos > current_pos) {
+        scores[index] = -3.402823466e+38F;
+        return;
+    }
+    float dot = 0.0f;
+    const size_t q_offset = (token * nhead + head) * dim;
+    const size_t k_offset = (key_pos * nkvhead + kv_head) * dim;
+    for (size_t x = 0; x < dim; ++x) {
+        dot += detail::toFloat(q[q_offset + x]) * detail::toFloat(k[k_offset + x]);
+    }
+    scores[index] = dot * scale;
+}
+
+template <unsigned int BLOCK_SIZE>
+__global__ void softmaxKernel(float *scores, size_t rows, size_t total_len) {
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float scratch[BLOCK_SIZE];
+    float local_max = -3.402823466e+38F;
+    for (size_t j = threadIdx.x; j < total_len; j += BLOCK_SIZE) {
+        local_max = fmaxf(local_max, scores[row * total_len + j]);
+    }
+    scratch[threadIdx.x] = local_max;
+    __syncthreads();
+    for (unsigned int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            scratch[threadIdx.x] = fmaxf(scratch[threadIdx.x], scratch[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    const float max_value = scratch[0];
+    float local_sum = 0.0f;
+    for (size_t j = threadIdx.x; j < total_len; j += BLOCK_SIZE) {
+        const float value = expf(scores[row * total_len + j] - max_value);
+        scores[row * total_len + j] = value;
+        local_sum += value;
+    }
+    scratch[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (unsigned int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / scratch[0];
+    for (size_t j = threadIdx.x; j < total_len; j += BLOCK_SIZE) {
+        scores[row * total_len + j] *= inv_sum;
+    }
+}
+
+template <typename T>
+__global__ void attentionValueKernel(T *out, const float *scores, const T *value,
+                                     size_t seqlen, size_t nhead, size_t value_dim,
+                                     size_t total_len, size_t nkvhead) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = seqlen * nhead * value_dim;
+    if (index >= count) return;
+    const size_t x = index % value_dim;
+    const size_t row = index / value_dim;
+    const size_t head = row % nhead;
+    const size_t kv_head = head / (nhead / nkvhead);
+    float sum = 0.0f;
+    for (size_t j = 0; j < total_len; ++j) {
+        sum += scores[row * total_len + j] *
+               detail::toFloat(value[(j * nkvhead + kv_head) * value_dim + x]);
+    }
+    out[index] = detail::fromFloat<T>(sum);
+}
+
+template <typename T>
+void launch(std::byte *out, const std::byte *q, const std::byte *k, const std::byte *value,
+            float scale, size_t seqlen, size_t nhead, size_t value_dim,
+            size_t total_len, size_t nkvhead, size_t dim, mcStream_t stream) {
+    if (seqlen == 0 || nhead == 0 || value_dim == 0) return;
+    const size_t rows = seqlen * nhead;
+    const size_t score_count = rows * total_len;
+    float *scores = nullptr;
+    detail::check(mcMalloc(reinterpret_cast<void **>(&scores), score_count * sizeof(float)),
+                  "MetaX self_attention mcMalloc failed");
+    try {
+        constexpr unsigned int block_size = 256;
+        attentionScoresKernel<<<detail::gridSize(score_count, block_size), block_size, 0, stream>>>(
+            scores, reinterpret_cast<const T *>(q), reinterpret_cast<const T *>(k),
+            scale, seqlen, nhead, total_len, nkvhead, dim);
+        detail::checkLaunch("MetaX self_attention score kernel launch failed");
+        softmaxKernel<block_size><<<static_cast<unsigned int>(rows), block_size, 0, stream>>>(
+            scores, rows, total_len);
+        detail::checkLaunch("MetaX self_attention softmax kernel launch failed");
+        const size_t output_count = rows * value_dim;
+        attentionValueKernel<<<detail::gridSize(output_count, block_size), block_size, 0, stream>>>(
+            reinterpret_cast<T *>(out), scores, reinterpret_cast<const T *>(value),
+            seqlen, nhead, value_dim, total_len, nkvhead);
+        detail::checkLaunch("MetaX self_attention value kernel launch failed");
+    } catch (...) {
+        mcFree(scores);
+        throw;
+    }
+    detail::check(mcFree(scores), "MetaX self_attention mcFree failed");
+}
+} // namespace
+
+void self_attention(std::byte *out, const std::byte *q,
+                    const std::byte *k, const std::byte *value,
+                    float scale, llaisysDataType_t type,
+                    size_t seqlen, size_t nhead, size_t value_dim,
+                    size_t total_len, size_t nkvhead, size_t dim,
+                    llaisysStream_t stream) {
+    const auto s = detail::stream(stream);
+    switch (type) {
+    case LLAISYS_DTYPE_F32:
+        return launch<float>(out, q, k, value, scale, seqlen, nhead, value_dim,
+                             total_len, nkvhead, dim, s);
+    case LLAISYS_DTYPE_F16:
+        return launch<__half>(out, q, k, value, scale, seqlen, nhead, value_dim,
+                              total_len, nkvhead, dim, s);
+    case LLAISYS_DTYPE_BF16:
+        return launch<detail::bfloat16>(out, q, k, value, scale, seqlen, nhead, value_dim,
+                                        total_len, nkvhead, dim, s);
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+} // namespace llaisys::ops::metax
