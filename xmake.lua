@@ -18,6 +18,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- METAX --
+option("mx-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX GPU")
+option_end()
+
+if has_config("mx-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -37,6 +49,16 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_rules("metax.macac")
+        add_files("src/device/metax/*.mc")
+        add_linkdirs(path.join(os.getenv("MACA_PATH") or "/opt/maca", "lib"), {public = true})
+        add_rpathdirs(path.join(os.getenv("MACA_PATH") or "/opt/maca", "lib"), {public = true})
+        add_links("mcruntime", {public = true})
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +105,16 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_rules("metax.macac")
+        add_files("src/ops/metax/*.mc")
+        add_linkdirs(path.join(os.getenv("MACA_PATH") or "/opt/maca", "lib"), {public = true})
+        add_rpathdirs(path.join(os.getenv("MACA_PATH") or "/opt/maca", "lib"), {public = true})
+        add_links("mcruntime", "mcblas", {public = true})
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -95,6 +127,21 @@ target("llaisys-ops")
     on_install(function (target) end)
 target_end()
 
+target("llaisys-models")
+    set_kind("static")
+    add_deps("llaisys-ops")
+
+    set_languages("cxx17")
+    set_warnings("all", "error")
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+    add_files("src/models/*/*.cpp")
+
+    on_install(function (target) end)
+target_end()
+
 target("llaisys")
     set_kind("shared")
     add_deps("llaisys-utils")
@@ -102,6 +149,7 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    add_deps("llaisys-models")
 
     set_languages("cxx17")
     set_warnings("all", "error")
