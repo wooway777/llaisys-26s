@@ -1,6 +1,7 @@
 # Xmake cache
 .xmake/
 build/
+build-ivcore/
 
 # Binaries
 bin/

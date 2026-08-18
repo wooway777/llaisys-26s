@@ -28,7 +28,7 @@ def random_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        load_kind(torch_tensor),
     )
 
     return torch_tensor, llaisys_tensor
@@ -56,7 +56,7 @@ def random_int_tensor(shape, device_name, dtype_name="i64", device_id=0, low=0, 
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        load_kind(torch_tensor),
     )
 
     return torch_tensor, llaisys_tensor
@@ -84,7 +84,7 @@ def zero_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        load_kind(torch_tensor),
     )
 
     return torch_tensor, llaisys_tensor
@@ -107,7 +107,7 @@ def arrange_tensor(
         llaisys_tensor.data_ptr(),
         torch_tensor.data_ptr(),
         bytes_,
-        llaisys.MemcpyKind.D2D,
+        load_kind(torch_tensor),
     )
 
     return torch_tensor, llaisys_tensor
@@ -141,11 +141,13 @@ def check_equal(
     )
     result = torch.as_strided(tmp, shape, strides)
     api = llaisys.RuntimeAPI(llaisys_result.device_type())
+    # torch 在 GPU 上则 D2D，在 CPU 上（host 缓冲区）则 D2H
+    kind = llaisys.MemcpyKind.D2D if result.is_cuda else llaisys.MemcpyKind.D2H
     api.memcpy_sync(
         result.data_ptr(),
         llaisys_result.data_ptr(),
         (right + 1) * tmp.element_size(),
-        llaisys.MemcpyKind.D2D,
+        kind,
     )
 
     if strict:
@@ -188,6 +190,9 @@ def torch_device(device_name: str, device_id=0):
         return torch.device("cpu")
     elif device_name == "nvidia":
         return torch.device(f"cuda:{device_id}")
+    elif device_name == "ivcore":
+        # Iluvatar（智铠100）在 torch 侧无独立设备类型，用 CPU 作为 host 缓冲区
+        return torch.device("cpu")
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
 
@@ -197,6 +202,8 @@ def llaisys_device(device_name: str):
         return llaisys.DeviceType.CPU
     elif device_name == "nvidia":
         return llaisys.DeviceType.NVIDIA
+    elif device_name == "ivcore":
+        return llaisys.DeviceType.IVCORE
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
 
@@ -206,8 +213,15 @@ def device_name(llaisys_device: llaisys.DeviceType):
         return "cpu"
     elif llaisys_device == llaisys.DeviceType.NVIDIA:
         return "nvidia"
+    elif llaisys_device == llaisys.DeviceType.IVCORE:
+        return "ivcore"
     else:
         raise ValueError(f"Unsupported llaisys device: {llaisys_device}")
+
+
+def load_kind(torch_tensor: torch.Tensor) -> llaisys.MemcpyKind:
+    """torch 在 GPU 上则 D2D，在 CPU 上（host 缓冲区）则 H2D。"""
+    return llaisys.MemcpyKind.D2D if torch_tensor.is_cuda else llaisys.MemcpyKind.H2D
 
 
 def torch_dtype(dtype_name: str):
