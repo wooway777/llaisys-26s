@@ -359,6 +359,16 @@ python test/test_runtime.py --device nvidia
 python test/test_infer.py --model [dir_path/to/model] --test --device nvidia
 ```
 
+天数 CoreX 复用 CUDA 兼容算子。启用后端时，将 Xmake 的 CUDA SDK 路径指向
+CoreX 安装目录：
+
+```bash
+xmake f --iluvatar-gpu=y --cuda=/usr/local/corex
+xmake
+xmake install
+python test/test_runtime.py --device iluvatar
+```
+
 提交并推送你的更改。你应该看到作业#4的自动测试通过了。
 
 ## 作业提交要求

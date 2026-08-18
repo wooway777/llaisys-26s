@@ -12,6 +12,16 @@
 #include "../ops/self_attention/op.hpp"
 #include "../ops/swiglu/op.hpp"
 
+#ifdef _OPENMP
+extern "C" int omp_get_max_threads(void);
+
+// Keep the OpenMP runtime as a direct dependency of the shared library.
+// Xmake places static operator archives after their linked libraries.
+__C int llaisysOpenMPMaxThreads() {
+    return omp_get_max_threads();
+}
+#endif
+
 __C {
     void llaisysAdd(llaisysTensor_t c, llaisysTensor_t a, llaisysTensor_t b) {
         llaisys::ops::add(c->tensor, a->tensor, b->tensor);
@@ -23,7 +33,7 @@ __C {
         llaisys::ops::embedding(out->tensor, index->tensor, weight->tensor);
     }
     void llaisysLinear(llaisysTensor_t out, llaisysTensor_t in, llaisysTensor_t weight, llaisysTensor_t bias) {
-        llaisys::ops::linear(out->tensor, in->tensor, weight->tensor, bias->tensor);
+        llaisys::ops::linear(out->tensor, in->tensor, weight->tensor, bias == nullptr ? nullptr : bias->tensor);
     }
     void llaisysRearrange(llaisysTensor_t out, llaisysTensor_t in) {
         llaisys::ops::rearrange(out->tensor, in->tensor);
