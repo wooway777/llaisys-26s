@@ -17,7 +17,13 @@
                   << EXCEPTION_LOCATION_MSG << std::endl; \
         throw std::runtime_error("Unsupported device");   \
     } while (0)
-
+// ============ 错误检查宏体系 ============
+// 四类职责分离：
+//   CHECK_ARGUMENT   — 外部参数合法性（用户错误 → invalid_argument）
+//   ASSERT           — 内部状态正确性（开发者错误 → runtime_error）
+//   TO_BE_IMPLEMENTED — 桩代码标记（未实现功能）
+//   CHECK_SAME_*      — 张量一致性检查（shape/dtype/device）
+// 所有宏输出文件名+行号+函数名，便于快速定位错误来源
 #define CHECK_ARGUMENT(condition, message)                                                 \
     do {                                                                                   \
         if (!(condition)) {                                                                \

@@ -9,12 +9,12 @@ class Runtime {
 private:
     llaisysDeviceType_t _device_type;
     int _device_id;
-    const LlaisysRuntimeAPI *_api;
-    MemoryAllocator *_allocator;
+    const LlaisysRuntimeAPI *_api;      // 这块设备自己的 12 个函数指针（malloc/memcpy/stream...）
+    MemoryAllocator *_allocator;        // 这块设备自己的内存分配器
     bool _is_active;
     void _activate();
     void _deactivate();
-    llaisysStream_t _stream;
+    llaisysStream_t _stream;            // 这块设备自己的流
     Runtime(llaisysDeviceType_t device_type, int device_id);
 
 public:

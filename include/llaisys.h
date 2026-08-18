@@ -1,6 +1,9 @@
 #ifndef __LLAISYS_H__
 #define __LLAISYS_H__
 
+// === 跨语言/跨平台导出宏 ===
+// __export: 控制共享库符号可见性（dllexport on MSVC, visibility on GCC）
+// __C: 在 C++ 编译时附加 extern "C"，防止 name mangling，使 Python ctypes 可按名字寻址
 #if defined(_WIN32)
 #define __export __declspec(dllexport)
 #elif defined(__GNUC__) && ((__GNUC__ >= 4) || (__GNUC__ == 3 && __GNUC_MINOR__ >= 3))
@@ -19,7 +22,9 @@
 #include <stdint.h>
 #endif
 
-// Device Types
+// === 设备类型枚举 ===
+// 编号连续，LLAISYS_DEVICE_TYPE_COUNT 用于 Context 遍历所有设备类型
+// 新增设备时在 COUNT 前追加
 typedef enum {
     LLAISYS_DEVICE_CPU = 0,
     //// TODO: Add more device types here. Numbers need to be consecutive.
@@ -27,7 +32,7 @@ typedef enum {
     LLAISYS_DEVICE_TYPE_COUNT
 } llaisysDeviceType_t;
 
-// Data Types
+// === 数据类型枚举 ===
 typedef enum {
     LLAISYS_DTYPE_INVALID = 0,
     LLAISYS_DTYPE_BYTE = 1,
@@ -51,8 +56,6 @@ typedef enum {
     LLAISYS_DTYPE_BF16 = 19,
 } llaisysDataType_t;
 
-// Runtime Types
-// Stream
 typedef void *llaisysStream_t;
 
 // Memory Copy Directions

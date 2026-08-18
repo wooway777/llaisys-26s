@@ -1,4 +1,9 @@
-#include "add_cpu.hpp"
+// ============ CPU Add 算子：模板分发模式参考 ============
+// 运行时 switch(llaisysDataType_t) 分发到编译期模板实例：
+//   运行时: F32 → reinterpret_cast<float*> → 调用 add_<float>
+//   运行时: BF16 → reinterpret_cast<bf16_t*> → 调用 add_<bf16_t>
+// if constexpr 特化处理 bf16/fp16：升 float 计算再降精度返回，避免精度溢出
+// 新算子可复用此模式：模板 + switch 的"两阶段分发"
 
 #include "../../../utils.hpp"
 

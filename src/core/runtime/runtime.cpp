@@ -4,6 +4,11 @@
 #include "../allocator/naive_allocator.hpp"
 
 namespace llaisys::core {
+// === Runtime 构造：设备资源初始化 ===
+// 1. 通过 getRuntimeAPI(device_type) 获取该设备的函数指针表
+// 2. 创建设备流（CPU 返回空指针，NVIDIA 应返回 cudaStream_t）
+// 3. 创建内存分配器
+// Runtime 对象由 Context 管理，不对外暴露构造入口
 Runtime::Runtime(llaisysDeviceType_t device_type, int device_id)
     : _device_type(device_type), _device_id(device_id), _is_active(false) {
     _api = llaisys::device::getRuntimeAPI(_device_type);
