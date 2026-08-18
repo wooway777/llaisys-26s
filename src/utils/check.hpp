@@ -1,88 +1,101 @@
+#pragma once
+
+#include "../utils.hpp"
+
+#include <cstddef>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
-#define EXCEPTION_LOCATION_MSG \
-    " from " << __func__ << " at " << __FILE__ << ":" << __LINE__ << "."
+#define EXCEPTION_LOCATION_MSG " from " << __func__ << " at " << __FILE__ << ":" << __LINE__ << "."
 
-#define EXCEPTION_UNSUPPORTED_DEVICE                                                      \
-    do {                                                                                  \
-        std::cerr << "[ERROR] Unsupported device" << EXCEPTION_LOCATION_MSG << std::endl; \
-        throw std::runtime_error("Unsupported device");                                   \
+#define EXCEPTION_UNSUPPORTED_DEVICE                                                               \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Unsupported device" << EXCEPTION_LOCATION_MSG << std::endl;          \
+        throw std::runtime_error("Unsupported device");                                            \
     } while (0)
 
-#define EXCEPTION_UNSUPPORTED_DATATYPE(DT__)              \
-    do {                                                  \
-        std::cerr << "[ERROR] Unsupported data type: "    \
-                  << llaisys::utils::dtype_to_str(DT__)   \
-                  << EXCEPTION_LOCATION_MSG << std::endl; \
-        throw std::runtime_error("Unsupported device");   \
+#define EXCEPTION_UNSUPPORTED_DATATYPE(DT__)                                                       \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Unsupported data type: " << llaisys::utils::dtype_to_str(DT__)       \
+                  << EXCEPTION_LOCATION_MSG << std::endl;                                          \
+        throw std::runtime_error("Unsupported data type");                                         \
     } while (0)
 
-#define CHECK_ARGUMENT(condition, message)                                                 \
-    do {                                                                                   \
-        if (!(condition)) {                                                                \
-            std::cerr << "[ERROR] Invalid argument: " << message << EXCEPTION_LOCATION_MSG \
-                      << std::endl;                                                        \
-            throw std::invalid_argument(message);                                          \
-        }                                                                                  \
+#define CHECK_ARGUMENT(condition, message)                                                         \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            std::cerr << "[ERROR] Invalid argument: " << message << EXCEPTION_LOCATION_MSG         \
+                      << std::endl;                                                                \
+            throw std::invalid_argument(message);                                                  \
+        }                                                                                          \
     } while (0)
 
-#define ASSERT(condition, message)                            \
-    do {                                                      \
-        if (!(condition)) {                                   \
-            std::cerr << "[ERROR] " << message << std::endl   \
-                      << "Assertion failed: " << #condition   \
-                      << EXCEPTION_LOCATION_MSG << std::endl; \
-            throw std::runtime_error("Assertion failed");     \
-        }                                                     \
+#define ASSERT(condition, message)                                                                 \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            std::cerr << "[ERROR] " << message << std::endl                                        \
+                      << "Assertion failed: " << #condition << EXCEPTION_LOCATION_MSG              \
+                      << std::endl;                                                                \
+            throw std::runtime_error("Assertion failed");                                          \
+        }                                                                                          \
     } while (0)
 
-#define TO_BE_IMPLEMENTED()                                                                   \
-    do {                                                                                      \
-        std::cerr << "[ERROR] Unimplemented function" << EXCEPTION_LOCATION_MSG << std::endl; \
-        throw std::runtime_error("Unimplemented function");                                   \
+#define TO_BE_IMPLEMENTED()                                                                        \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Unimplemented function" << EXCEPTION_LOCATION_MSG << std::endl;      \
+        throw std::runtime_error("Unimplemented function");                                        \
     } while (0)
 
-#define CHECK_SAME(ERR, FIRST, ...)                \
-    do {                                           \
-        for (const auto &arg___ : {__VA_ARGS__}) { \
-            if (FIRST != arg___) {                 \
-                { ERR; }                           \
-            }                                      \
-        }                                          \
+#define CHECK_SAME(ERR, FIRST, ...)                                                                \
+    do {                                                                                           \
+        for (const auto &arg___ : {__VA_ARGS__}) {                                                 \
+            if (FIRST != arg___) {                                                                 \
+                { ERR; }                                                                           \
+            }                                                                                      \
+        }                                                                                          \
     } while (0)
 
-#define EXCEPTION_SHAPE_MISMATCH                                                       \
-    do {                                                                               \
-        std::cerr << "[ERROR] Shapes mismatch" << EXCEPTION_LOCATION_MSG << std::endl; \
-        throw std::invalid_argument("Shapes mismatch");                                \
+#define EXCEPTION_SHAPE_MISMATCH                                                                   \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Shapes mismatch" << EXCEPTION_LOCATION_MSG << std::endl;             \
+        throw std::invalid_argument("Shapes mismatch");                                            \
     } while (0)
 
-#define CHECK_SAME_SHAPE(FIRST, ...) \
-    CHECK_SAME(EXCEPTION_SHAPE_MISMATCH, FIRST, __VA_ARGS__)
+#define CHECK_SAME_SHAPE(FIRST, ...) CHECK_SAME(EXCEPTION_SHAPE_MISMATCH, FIRST, __VA_ARGS__)
 
-#define EXCEPTION_DATATYPE_MISMATCH                                                       \
-    do {                                                                                  \
-        std::cerr << "[ERROR] Datatypes mismatch" << EXCEPTION_LOCATION_MSG << std::endl; \
-        throw std::invalid_argument("Datatypes mismatch");                                \
+#define EXCEPTION_DATATYPE_MISMATCH                                                                \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Datatypes mismatch" << EXCEPTION_LOCATION_MSG << std::endl;          \
+        throw std::invalid_argument("Datatypes mismatch");                                         \
     } while (0)
 
-#define CHECK_SAME_DTYPE(FIRST, ...) \
-    CHECK_SAME(EXCEPTION_DATATYPE_MISMATCH, FIRST, __VA_ARGS__)
+#define CHECK_SAME_DTYPE(FIRST, ...) CHECK_SAME(EXCEPTION_DATATYPE_MISMATCH, FIRST, __VA_ARGS__)
 
-#define EXCEPTION_DEVICE_MISMATCH                                                     \
-    do {                                                                              \
-        std::cerr << "[ERROR] Input tensors must be on the same device!" << std::endl \
-                  << "Device mismatch" << EXCEPTION_LOCATION_MSG << std::endl;        \
-        throw std::runtime_error("device mismatch");                                  \
+#define EXCEPTION_DEVICE_MISMATCH                                                                  \
+    do {                                                                                           \
+        std::cerr << "[ERROR] Input tensors must be on the same device!" << std::endl              \
+                  << "Device mismatch" << EXCEPTION_LOCATION_MSG << std::endl;                     \
+        throw std::runtime_error("device mismatch");                                               \
     } while (0)
 
-#define CHECK_SAME_DEVICE(FIRST, ...)                            \
-    do {                                                         \
-        for (const auto &tensor___ : {__VA_ARGS__}) {            \
-            if (FIRST->deviceType() != tensor___->deviceType()   \
-                || FIRST->deviceId() != tensor___->deviceId()) { \
-                { EXCEPTION_DEVICE_MISMATCH; }                   \
-            }                                                    \
-        }                                                        \
+#define CHECK_SAME_DEVICE(FIRST, ...)                                                              \
+    do {                                                                                           \
+        for (const auto &tensor___ : {__VA_ARGS__}) {                                              \
+            if (FIRST->deviceType() != tensor___->deviceType()                                     \
+                || FIRST->deviceId() != tensor___->deviceId()) {                                   \
+                { EXCEPTION_DEVICE_MISMATCH; }                                                     \
+            }                                                                                      \
+        }                                                                                          \
     } while (0)
+
+namespace llaisys::utils {
+
+inline std::size_t checked_product(std::size_t left, std::size_t right, const char *message) {
+    CHECK_ARGUMENT(left == 0 || right <= std::numeric_limits<std::size_t>::max() / left, message);
+
+    return left * right;
+}
+
+} // namespace llaisys::utils
