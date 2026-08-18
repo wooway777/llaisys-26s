@@ -88,3 +88,12 @@ htmlcov/
 Thumbs.db
 ehthumbs.db
 desktop.ini
+
+# claude code
+.claude
+
+# docs
+review
+
+# tmp-test
+perf
