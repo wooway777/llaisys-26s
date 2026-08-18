@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build LLAISYS for Iluvatar (智铠100 / MR-V100) using CoreX SDK clang.
 # 独立 ivcore 设备后端（LLAISYS_DEVICE_IVCORE）。
-# 说明：Iluvatar CoreX 与 CUDA 兼容，算子内核为同一套 CUDA 源码，
-#       由 CoreX clang（-x ivcore）编译；ivcore 算子封装复用 nvidia 内核实现。
+# 说明：8 个算子的 ivcore 内核为独立实现（src/ops/<op>/ivcore/），
+#       不再复用 nvidia 内核，由 CoreX clang（-x ivcore）编译。
 set -e
 cd "$(dirname "$0")/.."
 COREX=/usr/local/corex
@@ -16,7 +16,7 @@ LDFLAGS="-shared -L$COREX/lib64 -lcudart"
 
 echo "== CU 文件（CoreX clang）=="
 CU_O=""
-for f in src/device/nvidia/*.cu src/device/ivcore/*.cu src/ops/*/nvidia/*.cu src/ops/*/ivcore/*.cu; do
+for f in src/device/ivcore/*.cu src/ops/*/ivcore/*.cu; do
   [ -f "$f" ] || continue
   o="$OBJDIR/$(echo $f | tr "/" "_").o"
   $CC $CUFLAGS $INC -c "$f" -o "$o" || exit 1
