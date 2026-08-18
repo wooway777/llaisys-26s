@@ -1,5 +1,6 @@
 #include "llaisys.h"
 
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -113,26 +114,100 @@ fp16_t _f32_to_f16(float val);
 float _bf16_to_f32(bf16_t val);
 bf16_t _f32_to_bf16(float val);
 
+// Fast inline bf16 <-> float conversions (bit manipulation). The non-inline
+// versions above are kept for ABI compatibility, but the hot inner loops of
+// the operators use these so the compiler can inline them.
+inline float bf16_to_f32(bf16_t val) {
+    uint32_t bits = static_cast<uint32_t>(val._v) << 16;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline bf16_t f32_to_bf16(float val) {
+    uint32_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    // round-to-nearest-even
+    const uint32_t rounding_bias = 0x00007FFF + ((bits >> 16) & 1);
+    return bf16_t{static_cast<uint16_t>((bits + rounding_bias) >> 16)};
+}
+
+inline float f16_to_f32(fp16_t val) {
+    uint16_t h = val._v;
+    uint32_t sign = (h & 0x8000) << 16;
+    int32_t exponent = (h >> 10) & 0x1F;
+    uint32_t mantissa = h & 0x3FF;
+
+    uint32_t f32;
+    if (exponent == 31) {
+        if (mantissa != 0) {
+            f32 = sign | 0x7F800000 | (mantissa << 13);
+        } else {
+            f32 = sign | 0x7F800000;
+        }
+    } else if (exponent == 0) {
+        if (mantissa == 0) {
+            f32 = sign;
+        } else {
+            exponent = -14;
+            while ((mantissa & 0x400) == 0) {
+                mantissa <<= 1;
+                exponent--;
+            }
+            mantissa &= 0x3FF;
+            f32 = sign | ((exponent + 127) << 23) | (mantissa << 13);
+        }
+    } else {
+        f32 = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+    }
+    float result;
+    std::memcpy(&result, &f32, sizeof(result));
+    return result;
+}
+
+inline fp16_t f32_to_f16(float val) {
+    uint32_t f32;
+    std::memcpy(&f32, &val, sizeof(f32));
+    uint16_t sign = (f32 >> 16) & 0x8000;
+    int32_t exponent = ((f32 >> 23) & 0xFF) - 127;
+    uint32_t mantissa = f32 & 0x7FFFFF;
+
+    if (exponent >= 16) {
+        if (exponent == 128 && mantissa != 0) {
+            return fp16_t{static_cast<uint16_t>(sign | 0x7E00)};
+        }
+        return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
+    } else if (exponent >= -14) {
+        return fp16_t{(uint16_t)(sign | ((exponent + 15) << 10) | (mantissa >> 13))};
+    } else if (exponent >= -24) {
+        mantissa |= 0x800000;
+        mantissa >>= (-14 - exponent);
+        return fp16_t{(uint16_t)(sign | (mantissa >> 13))};
+    } else {
+        return fp16_t{(uint16_t)sign};
+    }
+}
+
 template <typename TypeTo, typename TypeFrom>
 TypeTo cast(TypeFrom val) {
     if constexpr (std::is_same<TypeTo, TypeFrom>::value) {
         return val;
     } else if constexpr (std::is_same<TypeTo, fp16_t>::value && std::is_same<TypeFrom, float>::value) {
-        return _f32_to_f16(val);
+        return f32_to_f16(val);
     } else if constexpr (std::is_same<TypeTo, fp16_t>::value && !std::is_same<TypeFrom, float>::value) {
-        return _f32_to_f16(static_cast<float>(val));
+        return f32_to_f16(static_cast<float>(val));
     } else if constexpr (std::is_same<TypeFrom, fp16_t>::value && std::is_same<TypeTo, float>::value) {
-        return _f16_to_f32(val);
+        return f16_to_f32(val);
     } else if constexpr (std::is_same<TypeFrom, fp16_t>::value && !std::is_same<TypeTo, float>::value) {
-        return static_cast<TypeTo>(_f16_to_f32(val));
+        return static_cast<TypeTo>(f16_to_f32(val));
     } else if constexpr (std::is_same<TypeTo, bf16_t>::value && std::is_same<TypeFrom, float>::value) {
-        return _f32_to_bf16(val);
+        return f32_to_bf16(val);
     } else if constexpr (std::is_same<TypeTo, bf16_t>::value && !std::is_same<TypeFrom, float>::value) {
-        return _f32_to_bf16(static_cast<float>(val));
+        return f32_to_bf16(static_cast<float>(val));
     } else if constexpr (std::is_same<TypeFrom, bf16_t>::value && std::is_same<TypeTo, float>::value) {
-        return _bf16_to_f32(val);
+        return bf16_to_f32(val);
     } else if constexpr (std::is_same<TypeFrom, bf16_t>::value && !std::is_same<TypeTo, float>::value) {
-        return static_cast<TypeTo>(_bf16_to_f32(val));
+        return static_cast<TypeTo>(bf16_to_f32(val));
     } else {
         return static_cast<TypeTo>(val);
     }

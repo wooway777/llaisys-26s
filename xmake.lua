@@ -1,5 +1,6 @@
 add_rules("mode.debug", "mode.release")
 set_encodings("utf-8")
+set_policy("check.auto_ignore_flags", false)
 
 add_includedirs("include")
 
@@ -16,6 +17,18 @@ option_end()
 if has_config("nv-gpu") then
     add_defines("ENABLE_NVIDIA_API")
     includes("xmake/nvidia.lua")
+end
+
+-- ILUVATAR (Iluvatar CoreX / 天数智芯) --
+option("ilu-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for Iluvatar CoreX GPU")
+option_end()
+
+if has_config("ilu-gpu") then
+    add_defines("ENABLE_ILUVATAR_API")
+    includes("xmake/iluvatar.lua")
 end
 
 target("llaisys-utils")
@@ -37,6 +50,12 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+    end
+    if has_config("ilu-gpu") then
+        add_deps("llaisys-device-iluvatar")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +102,12 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+    end
+    if has_config("ilu-gpu") then
+        add_deps("llaisys-ops-iluvatar")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -95,6 +120,20 @@ target("llaisys-ops")
     on_install(function (target) end)
 target_end()
 
+target("llaisys-models")
+    set_kind("static")
+    add_deps("llaisys-ops")
+    set_languages("cxx17")
+    set_warnings("all", "error")
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+    add_files("src/models/*/*.cpp")
+
+    on_install(function (target) end)
+target_end()
+
 target("llaisys")
     set_kind("shared")
     add_deps("llaisys-utils")
@@ -102,9 +141,26 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    add_deps("llaisys-models")
 
     set_languages("cxx17")
     set_warnings("all", "error")
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+        add_ldflags("-fopenmp", {force = true})
+        add_shflags("-fopenmp", {force = true})
+    end
+    if has_config("nv-gpu") then
+        add_syslinks("cudart")
+        add_linkdirs("/usr/local/cuda/lib64")
+        add_rpathdirs("/usr/local/cuda/lib64")
+    end
+    if has_config("ilu-gpu") then
+        add_syslinks("ixcudart")
+        local corex_home = os.getenv("COREX_HOME") or "/usr/local/corex"
+        add_linkdirs(corex_home .. "/lib")
+        add_rpathdirs(corex_home .. "/lib")
+    end
     add_files("src/llaisys/*.cc")
     set_installdir(".")
 
