@@ -1,0 +1,47 @@
+#include "swiglu_iluvatar.hpp"
+#include "ops/iluvatar_common.cuh"
+
+#include <cmath>
+#include <type_traits>
+
+namespace llaisys::ops::iluvatar {
+namespace {
+
+template <typename T>
+__global__ void swigluKernel(T *output,
+                             const T *gate,
+                             const T *up,
+                             size_t numel) {
+    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < numel) {
+        const float gate_value = common::toFloat(gate[index]);
+        const float up_value = common::toFloat(up[index]);
+        const float result = up_value * gate_value
+            / (1.0f + expf(-gate_value));
+        output[index] = common::fromFloat<T>(result);
+    }
+}
+
+} // namespace
+
+void swiglu(std::byte *output,
+            const std::byte *gate,
+            const std::byte *up,
+            llaisysDataType_t dtype,
+            size_t numel) {
+    if (numel == 0) {
+        return;
+    }
+    constexpr size_t threads = 256;
+    const size_t blocks = (numel + threads - 1) / threads;
+    common::dispatchFloatType(dtype, [&](auto *type_tag) {
+        using Scalar = typename std::remove_pointer<decltype(type_tag)>::type;
+        swigluKernel<<<blocks, threads>>>(
+            reinterpret_cast<Scalar *>(output),
+            reinterpret_cast<const Scalar *>(gate),
+            reinterpret_cast<const Scalar *>(up), numel);
+    });
+    common::checkLaunch("Iluvatar SwiGLU kernel");
+}
+
+} // namespace llaisys::ops::iluvatar

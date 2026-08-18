@@ -1,0 +1,60 @@
+#include "argmax_metax.hpp"
+#include "ops/metax_common.hpp"
+
+namespace llaisys::ops::metax {
+namespace {
+
+template <typename T>
+__global__ void argmaxKernel(
+    int64_t *max_index,
+    T *max_value,
+    const T *values,
+    size_t numel) {
+
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+
+    size_t best_index = 0;
+    float best_value = common::toFloat(values[0]);
+
+    for (size_t index = 1; index < numel; ++index) {
+        const float candidate =
+            common::toFloat(values[index]);
+
+        if (candidate > best_value) {
+            best_value = candidate;
+            best_index = index;
+        }
+    }
+
+    *max_index = static_cast<int64_t>(best_index);
+    *max_value = values[best_index];
+}
+
+} // namespace
+
+void argmax(std::byte *max_index,
+            std::byte *max_value,
+            const std::byte *values,
+            llaisysDataType_t dtype,
+            size_t numel) {
+
+    common::dispatchFloatType(
+        dtype,
+        [&](auto *type_tag) {
+            using T = decltype(*type_tag);
+            using Scalar =
+                typename std::remove_reference<T>::type;
+
+            argmaxKernel<<<1, 1>>>(
+                reinterpret_cast<int64_t *>(max_index),
+                reinterpret_cast<Scalar *>(max_value),
+                reinterpret_cast<const Scalar *>(values),
+                numel);
+        });
+
+    common::checkLaunch("MetaX argmax kernel");
+}
+
+} // namespace llaisys::ops::metax

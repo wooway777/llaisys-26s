@@ -1,0 +1,47 @@
+#include "embedding_iluvatar.hpp"
+#include "ops/iluvatar_common.cuh"
+
+namespace llaisys::ops::iluvatar {
+namespace {
+
+__global__ void embeddingKernel(uint8_t *output,
+                                const int64_t *indices,
+                                const uint8_t *weight,
+                                size_t index_count,
+                                size_t weight_rows,
+                                size_t row_bytes) {
+    const size_t offset = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total_bytes = index_count * row_bytes;
+    if (offset >= total_bytes) {
+        return;
+    }
+    const size_t output_row = offset / row_bytes;
+    const size_t column_byte = offset % row_bytes;
+    const int64_t weight_row = indices[output_row];
+    if (weight_row >= 0 && static_cast<size_t>(weight_row) < weight_rows) {
+        output[offset] = weight[static_cast<size_t>(weight_row) * row_bytes
+                                + column_byte];
+    }
+}
+
+} // namespace
+
+void embedding(std::byte *output,
+               const int64_t *indices,
+               const std::byte *weight,
+               size_t index_count,
+               size_t weight_rows,
+               size_t row_bytes) {
+    const size_t total_bytes = index_count * row_bytes;
+    if (total_bytes == 0) {
+        return;
+    }
+    constexpr size_t threads = 256;
+    embeddingKernel<<<(total_bytes + threads - 1) / threads, threads>>>(
+        reinterpret_cast<uint8_t *>(output), indices,
+        reinterpret_cast<const uint8_t *>(weight),
+        index_count, weight_rows, row_bytes);
+    common::checkLaunch("Iluvatar embedding kernel");
+}
+
+} // namespace llaisys::ops::iluvatar

@@ -1,0 +1,787 @@
+#include "self_attention_metax.hpp"
+#include "ops/metax_common.hpp"
+
+#include <mcblas/mcblas.h>
+#include <mcr/mc_runtime.h>
+
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace llaisys::ops::metax {
+namespace {
+
+void checkMc(mcError_t status, const char *operation) {
+    if (status != mcSuccess) {
+        throw std::runtime_error(
+            std::string(operation) + " failed: " +
+            mcGetErrorString(status));
+    }
+}
+
+void checkMcblas(mcblasStatus_t status, const char *operation) {
+    if (static_cast<int>(status) != 0) {
+        throw std::runtime_error(
+            std::string(operation) +
+            " failed, mcBLAS status=" +
+            std::to_string(static_cast<int>(status)));
+    }
+}
+
+mcblasHandle_t getMcblasHandle() {
+    static mcblasHandle_t handle = [] {
+        mcblasHandle_t h = nullptr;
+
+        checkMcblas(
+            mcblasCreate(&h),
+            "mcblasCreate");
+
+        checkMcblas(
+            mcblasSetMathMode(
+                h,
+                MCBLAS_TF32_TENSOR_OP_MATH),
+            "mcblasSetMathMode(TF32)");
+
+        return h;
+    }();
+
+    return handle;
+}
+
+float *allocFloat(size_t count) {
+    void *ptr = nullptr;
+    checkMc(
+        mcMalloc(&ptr, count * sizeof(float)),
+        "mcMalloc");
+    return reinterpret_cast<float *>(ptr);
+}
+
+/*
+ * Convert original token-major layout
+ *
+ *   [L, H, D]
+ *
+ * to head-major layout
+ *
+ *   [H, L, D]
+ */
+__global__ void packQueryKernel(
+    float *packed,
+    const float *query,
+    size_t query_length,
+    size_t query_heads,
+    size_t dimension) {
+
+    const size_t index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t count =
+        query_heads * query_length * dimension;
+
+    if (index >= count) {
+        return;
+    }
+
+    const size_t d =
+        index % dimension;
+
+    const size_t temp =
+        index / dimension;
+
+    const size_t token =
+        temp % query_length;
+
+    const size_t head =
+        temp / query_length;
+
+    packed[index] =
+        query[
+            (token * query_heads + head) *
+                dimension +
+            d];
+}
+
+/*
+ * Pack K and repeat KV heads for GQA:
+ *
+ *   [S, KVH, D] -> [H, S, D]
+ */
+__global__ void packKeyKernel(
+    float *packed,
+    const float *key,
+    size_t key_length,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t dimension) {
+
+    const size_t index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t count =
+        query_heads * key_length * dimension;
+
+    if (index >= count) {
+        return;
+    }
+
+    const size_t d =
+        index % dimension;
+
+    const size_t temp =
+        index / dimension;
+
+    const size_t token =
+        temp % key_length;
+
+    const size_t query_head =
+        temp / key_length;
+
+    const size_t heads_per_group =
+        query_heads / key_value_heads;
+
+    const size_t kv_head =
+        query_head / heads_per_group;
+
+    packed[index] =
+        key[
+            (token * key_value_heads + kv_head) *
+                dimension +
+            d];
+}
+
+__global__ void packValueKernel(
+    float *packed,
+    const float *value,
+    size_t key_length,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t value_dimension) {
+
+    const size_t index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t count =
+        query_heads *
+        key_length *
+        value_dimension;
+
+    if (index >= count) {
+        return;
+    }
+
+    const size_t d =
+        index % value_dimension;
+
+    const size_t temp =
+        index / value_dimension;
+
+    const size_t token =
+        temp % key_length;
+
+    const size_t query_head =
+        temp / key_length;
+
+    const size_t heads_per_group =
+        query_heads / key_value_heads;
+
+    const size_t kv_head =
+        query_head / heads_per_group;
+
+    packed[index] =
+        value[
+            (token * key_value_heads + kv_head) *
+                value_dimension +
+            d];
+}
+
+/*
+ * scores layout:
+ *
+ *   [H, L, S]
+ *
+ * Apply causal mask + stable softmax in place.
+ */
+__global__ void causalSoftmaxKernel(
+    float *scores,
+    size_t query_length,
+    size_t key_length,
+    size_t query_heads) {
+
+    const size_t row =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t row_count =
+        query_heads * query_length;
+
+    if (row >= row_count) {
+        return;
+    }
+
+    const size_t query_token =
+        row % query_length;
+
+    const size_t prefix_length =
+        key_length - query_length;
+
+    const size_t maximum_key =
+        prefix_length + query_token;
+
+    float *row_scores =
+        scores + row * key_length;
+
+    float maximum_score = -INFINITY;
+
+    for (size_t k = 0;
+         k <= maximum_key;
+         ++k) {
+        maximum_score =
+            fmaxf(maximum_score, row_scores[k]);
+    }
+
+    float sum = 0.0f;
+
+    for (size_t k = 0;
+         k <= maximum_key;
+         ++k) {
+
+        const float value =
+            expf(row_scores[k] - maximum_score);
+
+        row_scores[k] = value;
+        sum += value;
+    }
+
+    const float inverse_sum =
+        1.0f / sum;
+
+    for (size_t k = 0;
+         k <= maximum_key;
+         ++k) {
+        row_scores[k] *= inverse_sum;
+    }
+
+    for (size_t k = maximum_key + 1;
+         k < key_length;
+         ++k) {
+        row_scores[k] = 0.0f;
+    }
+}
+
+__global__ void unpackOutputKernel(
+    float *output,
+    const float *packed,
+    size_t query_length,
+    size_t query_heads,
+    size_t value_dimension) {
+
+    const size_t index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t count =
+        query_heads *
+        query_length *
+        value_dimension;
+
+    if (index >= count) {
+        return;
+    }
+
+    const size_t d =
+        index % value_dimension;
+
+    const size_t temp =
+        index / value_dimension;
+
+    const size_t token =
+        temp % query_length;
+
+    const size_t head =
+        temp / query_length;
+
+    output[
+        (token * query_heads + head) *
+            value_dimension +
+        d] = packed[index];
+}
+
+void selfAttentionF32(
+    float *output,
+    const float *query,
+    const float *key,
+    const float *value,
+    size_t query_length,
+    size_t key_length,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t query_key_dimension,
+    size_t value_dimension,
+    float scale) {
+
+    const size_t q_count =
+        query_heads *
+        query_length *
+        query_key_dimension;
+
+    const size_t k_count =
+        query_heads *
+        key_length *
+        query_key_dimension;
+
+    const size_t v_count =
+        query_heads *
+        key_length *
+        value_dimension;
+
+    const size_t score_count =
+        query_heads *
+        query_length *
+        key_length;
+
+    const size_t out_count =
+        query_heads *
+        query_length *
+        value_dimension;
+
+    float *q_packed = allocFloat(q_count);
+    float *k_packed = allocFloat(k_count);
+    float *v_packed = allocFloat(v_count);
+    float *scores = allocFloat(score_count);
+    float *out_packed = allocFloat(out_count);
+
+    constexpr size_t threads = 256;
+
+    packQueryKernel<<<
+        (q_count + threads - 1) / threads,
+        threads>>>(
+            q_packed,
+            query,
+            query_length,
+            query_heads,
+            query_key_dimension);
+
+    packKeyKernel<<<
+        (k_count + threads - 1) / threads,
+        threads>>>(
+            k_packed,
+            key,
+            key_length,
+            query_heads,
+            key_value_heads,
+            query_key_dimension);
+
+    packValueKernel<<<
+        (v_count + threads - 1) / threads,
+        threads>>>(
+            v_packed,
+            value,
+            key_length,
+            query_heads,
+            key_value_heads,
+            value_dimension);
+
+    common::checkLaunch(
+        "MetaX self-attention pack kernels");
+
+    mcblasHandle_t handle =
+        getMcblasHandle();
+
+    const float beta_zero = 0.0f;
+
+    /*
+     * For each head:
+     *
+     * scores = Q * K^T * scale
+     *
+     * Same row-major -> column-major transformation
+     * used by MetaX linear.
+     */
+    for (size_t head = 0;
+         head < query_heads;
+         ++head) {
+
+        const float *q_head =
+            q_packed +
+            head *
+                query_length *
+                query_key_dimension;
+
+        const float *k_head =
+            k_packed +
+            head *
+                key_length *
+                query_key_dimension;
+
+        float *score_head =
+            scores +
+            head *
+                query_length *
+                key_length;
+
+        checkMcblas(
+            mcblasSgemm(
+                handle,
+                MCBLAS_OP_T,
+                MCBLAS_OP_N,
+
+                static_cast<int>(key_length),
+                static_cast<int>(query_length),
+                static_cast<int>(
+                    query_key_dimension),
+
+                &scale,
+
+                k_head,
+                static_cast<int>(
+                    query_key_dimension),
+
+                q_head,
+                static_cast<int>(
+                    query_key_dimension),
+
+                &beta_zero,
+
+                score_head,
+                static_cast<int>(
+                    key_length)),
+            "mcblasSgemm(QK)");
+    }
+
+    const size_t softmax_rows =
+        query_heads * query_length;
+
+    causalSoftmaxKernel<<<
+        (softmax_rows + threads - 1) / threads,
+        threads>>>(
+            scores,
+            query_length,
+            key_length,
+            query_heads);
+
+    common::checkLaunch(
+        "MetaX self-attention softmax");
+
+    const float alpha = 1.0f;
+
+    /*
+     * output = softmax(scores) * V
+     */
+    for (size_t head = 0;
+         head < query_heads;
+         ++head) {
+
+        const float *prob_head =
+            scores +
+            head *
+                query_length *
+                key_length;
+
+        const float *v_head =
+            v_packed +
+            head *
+                key_length *
+                value_dimension;
+
+        float *out_head =
+            out_packed +
+            head *
+                query_length *
+                value_dimension;
+
+        checkMcblas(
+            mcblasSgemm(
+                handle,
+                MCBLAS_OP_N,
+                MCBLAS_OP_N,
+
+                static_cast<int>(
+                    value_dimension),
+                static_cast<int>(
+                    query_length),
+                static_cast<int>(
+                    key_length),
+
+                &alpha,
+
+                v_head,
+                static_cast<int>(
+                    value_dimension),
+
+                prob_head,
+                static_cast<int>(
+                    key_length),
+
+                &beta_zero,
+
+                out_head,
+                static_cast<int>(
+                    value_dimension)),
+            "mcblasSgemm(PV)");
+    }
+
+    unpackOutputKernel<<<
+        (out_count + threads - 1) / threads,
+        threads>>>(
+            output,
+            out_packed,
+            query_length,
+            query_heads,
+            value_dimension);
+
+    common::checkLaunch(
+        "MetaX self-attention unpack");
+
+    /*
+     * Workspace must remain alive until all kernels/GEMMs
+     * using it are complete.
+     */
+    checkMc(
+        mcDeviceSynchronize(),
+        "mcDeviceSynchronize");
+
+    mcFree(q_packed);
+    mcFree(k_packed);
+    mcFree(v_packed);
+    mcFree(scores);
+    mcFree(out_packed);
+}
+
+/*
+ * Existing generic path retained for F16 / BF16.
+ */
+template <typename T>
+__device__ float attentionScore(
+    const T *query,
+    const T *key,
+    size_t query_token,
+    size_t key_token,
+    size_t query_head,
+    size_t key_value_head,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t dimension,
+    float scale) {
+
+    const size_t query_offset =
+        (query_token * query_heads +
+         query_head) *
+        dimension;
+
+    const size_t key_offset =
+        (key_token * key_value_heads +
+         key_value_head) *
+        dimension;
+
+    float score = 0.0f;
+
+    for (size_t index = 0;
+         index < dimension;
+         ++index) {
+
+        score +=
+            common::toFloat(
+                query[query_offset + index]) *
+            common::toFloat(
+                key[key_offset + index]);
+    }
+
+    return score * scale;
+}
+
+template <typename T>
+__global__ void selfAttentionKernel(
+    T *output,
+    const T *query,
+    const T *key,
+    const T *value,
+    size_t query_length,
+    size_t key_length,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t query_key_dimension,
+    size_t value_dimension,
+    float scale) {
+
+    const size_t output_index =
+        blockIdx.x * blockDim.x + threadIdx.x;
+
+    const size_t output_count =
+        query_length *
+        query_heads *
+        value_dimension;
+
+    if (output_index >= output_count) {
+        return;
+    }
+
+    const size_t value_column =
+        output_index % value_dimension;
+
+    const size_t token_head =
+        output_index / value_dimension;
+
+    const size_t query_head =
+        token_head % query_heads;
+
+    const size_t query_token =
+        token_head / query_heads;
+
+    const size_t heads_per_group =
+        query_heads / key_value_heads;
+
+    const size_t key_value_head =
+        query_head / heads_per_group;
+
+    const size_t prefix_length =
+        key_length - query_length;
+
+    const size_t maximum_key =
+        prefix_length + query_token;
+
+    float maximum_score = -INFINITY;
+
+    for (size_t key_token = 0;
+         key_token <= maximum_key;
+         ++key_token) {
+
+        const float score =
+            attentionScore(
+                query,
+                key,
+                query_token,
+                key_token,
+                query_head,
+                key_value_head,
+                query_heads,
+                key_value_heads,
+                query_key_dimension,
+                scale);
+
+        maximum_score =
+            fmaxf(maximum_score, score);
+    }
+
+    float exponential_sum = 0.0f;
+    float weighted_value = 0.0f;
+
+    for (size_t key_token = 0;
+         key_token <= maximum_key;
+         ++key_token) {
+
+        const float score =
+            attentionScore(
+                query,
+                key,
+                query_token,
+                key_token,
+                query_head,
+                key_value_head,
+                query_heads,
+                key_value_heads,
+                query_key_dimension,
+                scale);
+
+        const float probability =
+            expf(score - maximum_score);
+
+        const size_t value_offset =
+            (key_token * key_value_heads +
+             key_value_head) *
+            value_dimension;
+
+        exponential_sum += probability;
+
+        weighted_value +=
+            probability *
+            common::toFloat(
+                value[
+                    value_offset +
+                    value_column]);
+    }
+
+    output[output_index] =
+        common::fromFloat<T>(
+            weighted_value /
+            exponential_sum);
+}
+
+} // namespace
+
+void selfAttention(
+    std::byte *output,
+    const std::byte *query,
+    const std::byte *key,
+    const std::byte *value,
+    llaisysDataType_t dtype,
+    size_t query_length,
+    size_t key_length,
+    size_t query_heads,
+    size_t key_value_heads,
+    size_t query_key_dimension,
+    size_t value_dimension,
+    float scale) {
+
+    const size_t output_count =
+        query_length *
+        query_heads *
+        value_dimension;
+
+    if (output_count == 0) {
+        return;
+    }
+
+    if (dtype == LLAISYS_DTYPE_F32) {
+        return selfAttentionF32(
+            reinterpret_cast<float *>(output),
+            reinterpret_cast<const float *>(query),
+            reinterpret_cast<const float *>(key),
+            reinterpret_cast<const float *>(value),
+            query_length,
+            key_length,
+            query_heads,
+            key_value_heads,
+            query_key_dimension,
+            value_dimension,
+            scale);
+    }
+
+    constexpr size_t threads = 256;
+
+    const size_t blocks =
+        (output_count + threads - 1) /
+        threads;
+
+    common::dispatchFloatType(
+        dtype,
+        [&](auto *type_tag) {
+
+            using Scalar =
+                typename std::remove_pointer<
+                    decltype(type_tag)>::type;
+
+            selfAttentionKernel<<<
+                blocks,
+                threads>>>(
+                    reinterpret_cast<Scalar *>(
+                        output),
+                    reinterpret_cast<
+                        const Scalar *>(query),
+                    reinterpret_cast<
+                        const Scalar *>(key),
+                    reinterpret_cast<
+                        const Scalar *>(value),
+                    query_length,
+                    key_length,
+                    query_heads,
+                    key_value_heads,
+                    query_key_dimension,
+                    value_dimension,
+                    scale);
+        });
+
+    common::checkLaunch(
+        "MetaX self-attention kernel");
+}
+
+} // namespace llaisys::ops::metax
