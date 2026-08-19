@@ -25,3 +25,16 @@ target("llaisys-ops-cpu")
     on_install(function (target) end)
 target_end()
 
+target("llaisys-models-cpu")
+    set_kind("static")
+    add_deps("llaisys-ops")
+    set_languages("cxx17")
+    set_warnings("all", "error")
+    if not is_plat("windows") then
+        add_cxflags("-fPIC", "-Wno-unknown-pragmas")
+    end
+
+
+    on_install(function (target) end)
+target_end()
+

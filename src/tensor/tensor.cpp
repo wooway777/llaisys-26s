@@ -164,27 +164,156 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    TO_BE_IMPLEMENTED();
+    if (this->numel() == 0) {
+        return true;
+    }
+
+    ptrdiff_t expected_stride = 1;
+    
+    for (size_t i = this->ndim(); i > 0; --i) {
+        const size_t dim = i - 1;
+
+        if (_meta.shape[dim] != 1 && _meta.strides[dim] != expected_stride) {
+            return false;
+        }
+        expected_stride *= static_cast<ptrdiff_t>(_meta.shape[dim]);
+    }
+
     return true;
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    // 维度数量校验
+    CHECK_ARGUMENT(order.size() == _meta.shape.size(),
+                   "Permute order must have the same number of dimensions as the tensor");
+    
+    // 越界与重复检查
+    std::vector<bool> seen(order.size(), false); // 用于检查重复维度
+    for (size_t d : order) {
+        CHECK_ARGUMENT(d < _meta.shape.size(),
+                       "Permute order contains an invalid dimension index");
+        CHECK_ARGUMENT(!seen[d],
+                       "Permute order contains a duplicate dimension");
+        seen[d] = true; // 标记该维度已被访问
+    }
+
+    // 重排形状和步长
+    std::vector<size_t> new_shape(order.size());
+    std::vector<ptrdiff_t> new_strides(order.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        new_shape[i] = _meta.shape[order[i]];
+        new_strides[i] = _meta.strides[order[i]];
+    }
+
+    TensorMeta meta{_meta.dtype, std::move(new_shape), std::move(new_strides)};
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
 }
 
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    const size_t old_numel = this->numel();
+    const size_t new_numel = std::accumulate(
+        shape.begin(), shape.end(), size_t(1), std::multiplies<size_t>());
+    CHECK_ARGUMENT(old_numel == new_numel, "View shape must preserve the number of elements");
+
+    std::vector<ptrdiff_t> new_strides(shape.size());
+
+    if (old_numel == 0) {
+        if (shape == _meta.shape) {
+            new_strides = _meta.strides;
+        } else {
+            ptrdiff_t stride = 1;
+            for (size_t i = shape.size(); i > 0; --i) {
+                new_strides[i - 1] = stride;
+                stride *= static_cast<ptrdiff_t>(shape[i - 1]);
+            }
+        }
+
+        TensorMeta meta{_meta.dtype, shape, std::move(new_strides)};
+        return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
+    }
+
+    if (_meta.shape.empty()) {
+        ptrdiff_t stride = 1;
+        for (size_t i = shape.size(); i > 0; --i) {
+            new_strides[i - 1] = stride;
+            stride *= static_cast<ptrdiff_t>(shape[i - 1]);
+        }
+
+        TensorMeta meta{_meta.dtype, shape, std::move(new_strides)};
+        return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
+    }
+
+    ptrdiff_t view_dim = static_cast<ptrdiff_t>(shape.size()) - 1;
+    size_t tensor_numel = 1;
+    size_t view_numel = 1;
+    ptrdiff_t chunk_base_stride = _meta.strides.back();
+
+    for (size_t i = _meta.shape.size(); i > 0; --i) {
+        const size_t tensor_dim = i - 1;
+        tensor_numel *= _meta.shape[tensor_dim];
+
+        const bool chunk_ends =
+            tensor_dim == 0
+            || (_meta.shape[tensor_dim - 1] != 1
+                && _meta.strides[tensor_dim - 1]
+                       != static_cast<ptrdiff_t>(tensor_numel) * chunk_base_stride);
+
+        if (!chunk_ends) {
+            continue;
+        }
+
+        while (view_dim >= 0
+               && (view_numel < tensor_numel || shape[static_cast<size_t>(view_dim)] == 1)) {
+            new_strides[static_cast<size_t>(view_dim)] =
+                static_cast<ptrdiff_t>(view_numel) * chunk_base_stride;
+            view_numel *= shape[static_cast<size_t>(view_dim)];
+            --view_dim;
+        }
+
+        CHECK_ARGUMENT(view_numel == tensor_numel,
+                       "View shape is incompatible with the tensor's shape and strides");
+
+        if (tensor_dim > 0) {
+            chunk_base_stride = _meta.strides[tensor_dim - 1];
+            tensor_numel = 1;
+            view_numel = 1;
+        }
+    }
+
+    CHECK_ARGUMENT(view_dim == -1,
+                   "View shape is incompatible with the tensor's shape and strides");
+
+    TensorMeta meta{_meta.dtype, shape, std::move(new_strides)};
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(dim < _meta.shape.size(),
+                   "Slice dim must be less than the number of dimensions");
+    CHECK_ARGUMENT(start < end,
+                   "Slice start must be less than end");
+    CHECK_ARGUMENT(end <= _meta.shape[dim],
+                   "Slice end must be less than or equal to the dimension size");
+
+    // 切片后该维度形状改变
+    std::vector<size_t> new_shape = _meta.shape;
+    new_shape[dim] = end - start;
+
+    // 切片后数据的字节偏移量
+    size_t new_offset = _offset
+                        + start * static_cast<size_t>(_meta.strides[dim]) * elementSize();
+
+    TensorMeta meta{_meta.dtype, std::move(new_shape), _meta.strides};
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, new_offset));
 }
 
 void Tensor::load(const void *src_) {
-    TO_BE_IMPLEMENTED();
+    core::context().setDevice(this->deviceType(), this->deviceId());
+    core::context().runtime().api()->memcpy_sync(
+        this->data(),
+        src_,
+        this->numel() * this->elementSize(),
+        LLAISYS_MEMCPY_H2D);
 }
 
 tensor_t Tensor::contiguous() const {
