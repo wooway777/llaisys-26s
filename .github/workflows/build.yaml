@@ -18,7 +18,7 @@ jobs:
     steps:
 
     - name: checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: install xmake
       uses: xmake-io/github-action-setup-xmake@v1
@@ -46,15 +46,12 @@ jobs:
     
     - name: Assignment-2
       run: |
-        python test/ops/add.py 
-        python test/ops/argmax.py
-        python test/ops/embedding.py
-        python test/ops/linear.py 
-        python test/ops/rms_norm.py
-        python test/ops/rope.py
-        python test/ops/self_attention.py
-        python test/ops/swiglu.py
+        python test/test_ops.py
 
     - name: Assignment-3
       run: |
+        python test/test_serving.py
+        python test/test_sampling.py
+        python -m py_compile python/llaisys/server.py python/llaisys/serve.py python/llaisys/benchmark.py
+        python test/test_server.py
         python test/test_infer.py --test

@@ -31,12 +31,42 @@ __C {
 
     struct LlaisysQwen2Model;
 
+    struct LlaisysSamplingConfig {
+        float temperature;
+        size_t top_k;
+        float top_p;
+        float repetition_penalty;
+        uint64_t seed;
+    };
+
     __export struct LlaisysQwen2Model *llaisysQwen2ModelCreate(const LlaisysQwen2Meta *meta, llaisysDeviceType_t device, int *device_ids, int ndevice);
 
     __export void llaisysQwen2ModelDestroy(struct LlaisysQwen2Model * model);
 
     __export struct LlaisysQwen2Weights *llaisysQwen2ModelWeights(struct LlaisysQwen2Model * model);
 
+    __export void llaisysQwen2ModelReset(struct LlaisysQwen2Model * model);
+
     __export int64_t llaisysQwen2ModelInfer(struct LlaisysQwen2Model * model, int64_t * token_ids, size_t ntoken);
+
+    __export int64_t llaisysQwen2ModelInferSample(struct LlaisysQwen2Model * model, int64_t * token_ids, size_t ntoken, const LlaisysSamplingConfig * config);
+
+    __export int llaisysQwen2SequenceCreate(struct LlaisysQwen2Model *model, uint64_t sequence_id, size_t capacity);
+
+    __export void llaisysQwen2SequenceDestroy(struct LlaisysQwen2Model *model, uint64_t sequence_id);
+
+    __export int llaisysQwen2SequenceReset(struct LlaisysQwen2Model *model, uint64_t sequence_id);
+
+    __export int llaisysQwen2SequenceConfigureLogprobs(struct LlaisysQwen2Model *model, uint64_t sequence_id, size_t top_n);
+
+    __export size_t llaisysQwen2SequenceGetLogprobs(struct LlaisysQwen2Model *model, uint64_t sequence_id, int64_t *selected_token, float *selected_logprob, int64_t *top_token_ids, float *top_logprobs, size_t capacity);
+
+    __export int64_t llaisysQwen2SequenceInfer(struct LlaisysQwen2Model *model, uint64_t sequence_id, int64_t *token_ids, size_t ntoken);
+
+    __export int64_t llaisysQwen2SequenceInferSample(struct LlaisysQwen2Model *model, uint64_t sequence_id, int64_t *token_ids, size_t ntoken, const LlaisysSamplingConfig *config);
+
+    __export int llaisysQwen2BatchInfer(struct LlaisysQwen2Model *model, const uint64_t *sequence_ids, const int64_t *token_ids, size_t batch_size, int64_t *output_ids);
+
+    __export int llaisysQwen2BatchInferSample(struct LlaisysQwen2Model *model, const uint64_t *sequence_ids, const int64_t *token_ids, size_t batch_size, const LlaisysSamplingConfig *configs, int64_t *output_ids);
 }
 #endif // LLAISYS_MODELS_QWEN2_H

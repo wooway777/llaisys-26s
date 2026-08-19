@@ -5,6 +5,25 @@ from .libllaisys import MemcpyKind
 from .libllaisys import llaisysStream_t as Stream
 from .tensor import Tensor
 from .ops import Ops
+from .serving import (
+    ChatMessage,
+    ChatService,
+    FinishReason,
+    GenerationRequest,
+    KVCacheBudget,
+    OrcaScheduler,
+    RequestPool,
+    RequestPhase,
+    RequestScheduler,
+    RequestStatus,
+    RoundRobinScheduler,
+    ServiceOverloadedError,
+    ServiceUnavailableError,
+    Session,
+    SessionManager,
+    TokenEvent,
+)
+from .server import OpenAIAPIServer, ServingMetrics
 from . import models
 from .models import *
 
@@ -16,5 +35,23 @@ __all__ = [
     "Stream",
     "Tensor",
     "Ops",
+    "ChatMessage",
+    "ChatService",
+    "FinishReason",
+    "GenerationRequest",
+    "KVCacheBudget",
+    "OrcaScheduler",
+    "RequestPool",
+    "RequestPhase",
+    "RequestScheduler",
+    "RequestStatus",
+    "RoundRobinScheduler",
+    "ServiceOverloadedError",
+    "ServiceUnavailableError",
+    "Session",
+    "SessionManager",
+    "TokenEvent",
+    "OpenAIAPIServer",
+    "ServingMetrics",
     "models",
 ]

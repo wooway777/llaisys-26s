@@ -4,6 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/add_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "../nvidia_common.cuh"
+#endif
 
 namespace llaisys::ops {
 void add(tensor_t c, tensor_t a, tensor_t b) {
@@ -20,16 +23,11 @@ void add(tensor_t c, tensor_t a, tensor_t b) {
 
     llaisys::core::context().setDevice(c->deviceType(), c->deviceId());
 
-    switch (c->deviceType()) {
-    case LLAISYS_DEVICE_CPU:
-        return cpu::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
 #ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
-#endif
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
+    if (c->deviceType() == LLAISYS_DEVICE_NVIDIA) {
+        return nvidia::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 } // namespace llaisys::ops
