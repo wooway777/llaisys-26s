@@ -1,0 +1,74 @@
+#include "linear_metax.hpp"
+
+#include "../../../utils.hpp"
+
+#include <mc_runtime.h>
+#include <maca_fp16.h>
+#include <maca_bfloat16.h>
+
+namespace llaisys::ops::metax {
+
+// ponytail: naive GEMM with fp32 accumulation; swap in maca BLAS if throughput matters.
+template <typename T>
+__global__ void linear_kernel(T *out, const T *in, const T *weight, const T *bias,
+                              size_t batch, size_t in_feature, size_t out_feature, bool has_bias) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= batch * out_feature) return;
+    size_t b = idx / out_feature;
+    size_t j = idx % out_feature;
+
+    float acc = 0.0f;
+    const T *in_row = in + b * in_feature;
+    const T *w_row = weight + j * in_feature;
+    for (size_t k = 0; k < in_feature; ++k) {
+        acc += static_cast<float>(in_row[k]) * static_cast<float>(w_row[k]);
+    }
+    if (has_bias) {
+        acc += static_cast<float>(bias[j]);
+    }
+    out[idx] = static_cast<T>(acc);
+}
+
+void linear(std::byte *out, const std::byte *in, const std::byte *weight, const std::byte *bias,
+            llaisysDataType_t type, size_t batch, size_t in_feature, size_t out_feature) {
+    if (batch == 0 || in_feature == 0 || out_feature == 0) return;
+
+    const size_t total = batch * out_feature;
+    const int block = 256;
+    const int grid = static_cast<int>((total + block - 1) / block);
+    const bool has_bias = (bias != nullptr);
+
+    switch (type) {
+        case LLAISYS_DTYPE_F32: {
+            linear_kernel<<<grid, block>>>(
+                reinterpret_cast<float*>(out),
+                reinterpret_cast<const float*>(in),
+                reinterpret_cast<const float*>(weight),
+                reinterpret_cast<const float*>(bias),
+                batch, in_feature, out_feature, has_bias);
+            break;
+        }
+        case LLAISYS_DTYPE_F16: {
+            linear_kernel<<<grid, block>>>(
+                reinterpret_cast<__half*>(out),
+                reinterpret_cast<const __half*>(in),
+                reinterpret_cast<const __half*>(weight),
+                reinterpret_cast<const __half*>(bias),
+                batch, in_feature, out_feature, has_bias);
+            break;
+        }
+        case LLAISYS_DTYPE_BF16: {
+            linear_kernel<<<grid, block>>>(
+                reinterpret_cast<maca_bfloat16*>(out),
+                reinterpret_cast<const maca_bfloat16*>(in),
+                reinterpret_cast<const maca_bfloat16*>(weight),
+                reinterpret_cast<const maca_bfloat16*>(bias),
+                batch, in_feature, out_feature, has_bias);
+            break;
+        }
+        default:
+            EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+
+} // namespace llaisys::ops::metax

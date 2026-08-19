@@ -3,6 +3,8 @@ set_encodings("utf-8")
 
 add_includedirs("include")
 
+add_moduledirs("xmake/modules")
+
 -- CPU --
 includes("xmake/cpu.lua")
 
@@ -16,6 +18,30 @@ option_end()
 if has_config("nv-gpu") then
     add_defines("ENABLE_NVIDIA_API")
     includes("xmake/nvidia.lua")
+end
+
+-- MUSA --
+option("musa-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for Moore Threads MUSA GPU")
+option_end()
+
+if has_config("musa-gpu") then
+    add_defines("ENABLE_MUSA_API")
+    includes("xmake/musa.lua")
+end
+
+-- MetaX (MXMACA) --
+option("metax-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX MXMACA GPU")
+option_end()
+
+if has_config("metax-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
 end
 
 target("llaisys-utils")
@@ -37,6 +63,22 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+        add_syslinks("cudart")
+    end
+
+    if has_config("musa-gpu") then
+        add_deps("llaisys-device-musa")
+        add_syslinks("musart")
+    end
+
+    if has_config("metax-gpu") then
+        add_deps("llaisys-device-metax")
+        add_syslinks("mcruntime")
+        add_linkdirs("/usr/local/maca/lib", "/opt/maca/lib")
+        add_rpathdirs("/usr/local/maca/lib", "/opt/maca/lib")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +125,23 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+        add_syslinks("cudart")
+    end
+
+    if has_config("musa-gpu") then
+        add_deps("llaisys-ops-musa")
+        add_syslinks("musart")
+    end
+
+    if has_config("metax-gpu") then
+        add_deps("llaisys-ops-metax")
+        add_syslinks("mcruntime")
+        add_linkdirs("/usr/local/maca/lib", "/opt/maca/lib")
+        add_rpathdirs("/usr/local/maca/lib", "/opt/maca/lib")
+    end
+
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -102,10 +161,26 @@ target("llaisys")
     add_deps("llaisys-core")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
+    if has_config("nv-gpu") then
+        add_syslinks("cudart")
+        -- link optional CUDA libs used by nvidia ops if present
+        add_syslinks("cublas")
+    end
+
+    if has_config("musa-gpu") then
+        add_syslinks("musart")
+        add_syslinks("mublas")
+    end
+
+    if has_config("metax-gpu") then
+        add_syslinks("mcruntime")
+        add_linkdirs("/usr/local/maca/lib", "/opt/maca/lib")
+        add_rpathdirs("/usr/local/maca/lib", "/opt/maca/lib")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
-    add_files("src/llaisys/*.cc")
+    add_files("src/llaisys/**.cc")
     set_installdir(".")
 
     

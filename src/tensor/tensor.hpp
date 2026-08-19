@@ -33,7 +33,7 @@ public:
     const std::vector<size_t> &shape() const;
     const std::vector<ptrdiff_t> &strides() const;
     llaisysDataType_t dtype() const;
-    llaisysDeviceType_t deviceType() const;
+    llaisysDeviceType_t deviceType() const; 
     int deviceId() const;
     size_t numel() const;
     size_t elementSize() const;
@@ -45,7 +45,9 @@ public:
 
     // Meta Transform
     tensor_t permute(const std::vector<size_t> &order) const;
+
     tensor_t slice(size_t dim, size_t start, size_t end) const;
+
     tensor_t view(const std::vector<size_t> &shape) const;
 
     // Load data from host memory

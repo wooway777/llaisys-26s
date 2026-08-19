@@ -1,0 +1,131 @@
+#include "../runtime_api.hpp"
+
+#include <mc_runtime.h>
+
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace llaisys::device::metax {
+
+namespace {
+
+inline void checkMc(mcError_t err, const char *expr, const char *file, int line) {
+    if (err != mcSuccess) {
+        throw std::runtime_error(
+            std::string("[METAX ERROR] ") + expr + " failed: " + mcGetErrorString(err)
+            + " at " + file + ":" + std::to_string(line));
+    }
+}
+
+#define CHECK_MC(call) checkMc((call), #call, __FILE__, __LINE__)
+
+inline mcMemcpyKind toMcMemcpyKind(llaisysMemcpyKind_t kind) {
+    switch (kind) {
+    case LLAISYS_MEMCPY_H2H:
+        return mcMemcpyHostToHost;
+    case LLAISYS_MEMCPY_H2D:
+        return mcMemcpyHostToDevice;
+    case LLAISYS_MEMCPY_D2H:
+        return mcMemcpyDeviceToHost;
+    case LLAISYS_MEMCPY_D2D:
+        return mcMemcpyDeviceToDevice;
+    default:
+        throw std::invalid_argument("unsupported llaisysMemcpyKind_t");
+    }
+}
+
+} // namespace
+
+namespace runtime_api {
+
+int getDeviceCount() {
+    int count = 0;
+    CHECK_MC(mcGetDeviceCount(&count));
+    return count;
+}
+
+void setDevice(int device_id) {
+    CHECK_MC(mcSetDevice(device_id));
+}
+
+void deviceSynchronize() {
+    CHECK_MC(mcDeviceSynchronize());
+}
+
+llaisysStream_t createStream() {
+    mcStream_t stream = nullptr;
+    CHECK_MC(mcStreamCreate(&stream));
+    return static_cast<llaisysStream_t>(stream);
+}
+
+// Runtime teardown runs from the thread-local Context destructor at process exit,
+// after the driver has already torn down its context; destroying the stream there
+// can crash the driver. The stream is process-lifetime and reclaimed at exit.
+void destroyStream(llaisysStream_t) {
+}
+
+void streamSynchronize(llaisysStream_t stream) {
+    CHECK_MC(mcStreamSynchronize(static_cast<mcStream_t>(stream)));
+}
+
+void *mallocDevice(size_t size) {
+    void *ptr = nullptr;
+    CHECK_MC(mcMalloc(&ptr, size));
+    return ptr;
+}
+
+void freeDevice(void *ptr) {
+    mcError_t err = mcFree(ptr);
+    if (err != mcSuccess) {
+        std::cerr << "[METAX ERROR] mcFree failed: " << mcGetErrorString(err) << std::endl;
+    }
+}
+
+void *mallocHost(size_t size) {
+    void *ptr = nullptr;
+    CHECK_MC(mcMallocHost(&ptr, size));
+    return ptr;
+}
+
+void freeHost(void *ptr) {
+    mcError_t err = mcFreeHost(ptr);
+    if (err != mcSuccess) {
+        std::cerr << "[METAX ERROR] mcFreeHost failed: " << mcGetErrorString(err) << std::endl;
+    }
+}
+
+void memcpySync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind) {
+    CHECK_MC(mcMemcpy(dst, src, size, toMcMemcpyKind(kind)));
+}
+
+void memcpyAsync(void *dst, const void *src, size_t size, llaisysMemcpyKind_t kind, llaisysStream_t stream) {
+    CHECK_MC(mcMemcpyAsync(
+        dst,
+        src,
+        size,
+        toMcMemcpyKind(kind),
+        static_cast<mcStream_t>(stream)));
+}
+
+static const LlaisysRuntimeAPI RUNTIME_API = {
+    &getDeviceCount,
+    &setDevice,
+    &deviceSynchronize,
+    &createStream,
+    &destroyStream,
+    &streamSynchronize,
+    &mallocDevice,
+    &freeDevice,
+    &mallocHost,
+    &freeHost,
+    &memcpySync,
+    &memcpyAsync};
+
+} // namespace runtime_api
+
+const LlaisysRuntimeAPI *getRuntimeAPI() {
+    return &runtime_api::RUNTIME_API;
+}
+
+} // namespace llaisys::device::metax
