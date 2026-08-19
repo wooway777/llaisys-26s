@@ -24,6 +24,7 @@ typedef enum {
     LLAISYS_DEVICE_CPU = 0,
     //// TODO: Add more device types here. Numbers need to be consecutive.
     LLAISYS_DEVICE_NVIDIA = 1,
+    LLAISYS_DEVICE_MUSA = 2,
     LLAISYS_DEVICE_TYPE_COUNT
 } llaisysDeviceType_t;
 
@@ -62,5 +63,9 @@ typedef enum {
     LLAISYS_MEMCPY_D2H = 2,
     LLAISYS_MEMCPY_D2D = 3,
 } llaisysMemcpyKind_t;
+
+// Error handling
+__C __export const char *llaisysGetLastError(void);
+__C __export void llaisysClearLastError(void);
 
 #endif // __LLAISYS_H__

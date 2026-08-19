@@ -1,8 +1,11 @@
+import ctypes
 import os
 import sys
-import ctypes
+
 from pathlib import Path
 
+from .error import load_error
+from .error import raise_last_error as _raise_last_error
 from .runtime import load_runtime
 from .runtime import LlaisysRuntimeAPI
 from .llaisys_types import llaisysDeviceType_t, DeviceType
@@ -12,6 +15,12 @@ from .llaisys_types import llaisysStream_t
 from .tensor import llaisysTensor_t
 from .tensor import load_tensor
 from .ops import load_ops
+from .models import (
+    load_models,
+    LlaisysQwen2Meta,
+    LlaisysQwen2Weights,
+    llaisysQwen2Model_t,
+)
 
 
 def load_shared_library():
@@ -35,9 +44,16 @@ def load_shared_library():
 
 
 LIB_LLAISYS = load_shared_library()
+
+load_error(LIB_LLAISYS)
 load_runtime(LIB_LLAISYS)
 load_tensor(LIB_LLAISYS)
 load_ops(LIB_LLAISYS)
+load_models(LIB_LLAISYS)
+
+
+def raise_last_error():
+    _raise_last_error(LIB_LLAISYS)
 
 
 __all__ = [
@@ -51,5 +67,5 @@ __all__ = [
     "DeviceType",
     "llaisysMemcpyKind_t",
     "MemcpyKind",
-    "llaisysStream_t",
+    "raise_last_error",
 ]
