@@ -1,0 +1,459 @@
+#include "linear_metax.hpp"
+#include "../../../utils.hpp"
+#include "../../metax_common.cuh"
+
+namespace llaisys::ops::metax {
+
+// =====================================================================
+// GEMV (decode 阶段, batch == 1): out[o] = sum_k in[k] * W[o][k] (+ bias)
+// bf16/f16 版本: 双缓冲 + f16 smem 存储。
+//   - 权重块按 [k][o] 转置放入 smem(以 u16 存储, 计算期无 bank conflict)
+//   - 双缓冲让下一 tile 的加载与当前 tile 的计算重叠, 隐藏 HBM 延迟
+//   - uint4(8 元素) 向量化加载全局权重
+//   - smem 33.3KB/block: 提升 SM 占用并让小块 GEMV 铺满更多 SM
+// f32 版本: 单缓冲 float smem(简单路径, 模型推理走 bf16)
+// =====================================================================
+template <typename T>
+__device__ inline float raw16_to_float(uint16_t v) {
+    if constexpr (std::is_same_v<T, llaisys::bf16_t>)
+        return bf16_to_float(v);
+    else
+        return fp16_to_float(v);
+}
+
+template <typename T>
+__global__ void linear_gemv_kernel_u16(T *out, const T *in, const T *weight, const T *bias,
+                                       size_t in_features, size_t out_features) {
+    // 每个 block 处理 TILE_O 个输出；BLOCK = SPLIT * TILE_O（split-K），
+    // SPLIT 个线程各算 K 的 1/SPLIT 段，最后 smem 归约。FMA 依赖链缩短、在途内存请求增多。
+    constexpr int TILE_O = 64;
+    constexpr int TILE_K = 64;
+    constexpr int BLOCK = 256;
+    constexpr int SPLIT = 4;
+    extern __shared__ __align__(16) uint16_t s_w[];              // [TILE_K][TILE_O] 转置
+    float *s_in = reinterpret_cast<float *>(s_w + TILE_K * TILE_O); // [TILE_K]
+    float *s_acc = s_in + TILE_K;                                 // [SPLIT][TILE_O]
+
+    const int tid = threadIdx.x;
+    const int half = tid / TILE_O;
+    const int lane = tid % TILE_O;
+    const size_t o = blockIdx.x * TILE_O + lane;
+    const size_t o0 = blockIdx.x * TILE_O;
+    const uint16_t *W = reinterpret_cast<const uint16_t *>(weight);
+    const uint16_t *In = reinterpret_cast<const uint16_t *>(in);
+    const size_t ktiles = (in_features + TILE_K - 1) / TILE_K;
+    float acc = 0.0f;
+
+    for (size_t kt = 0; kt < ktiles; ++kt) {
+        const size_t k0 = kt * TILE_K;
+        const bool full = (o0 + TILE_O <= out_features) && (k0 + TILE_K <= in_features) &&
+                          (in_features % 8 == 0);
+        if (full) {
+            for (int i = tid; i < TILE_O * (TILE_K / 8); i += BLOCK) {
+                const int row = i / (TILE_K / 8);
+                const int col = i % (TILE_K / 8);
+                const uint4 v =
+                    *reinterpret_cast<const uint4 *>(W + (o0 + row) * in_features + k0 + col * 8);
+                const uint16_t *p = reinterpret_cast<const uint16_t *>(&v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    s_w[(col * 8 + j) * TILE_O + row] = p[j];
+            }
+            if (tid < TILE_K / 8) {
+                const uint4 v = *reinterpret_cast<const uint4 *>(In + k0 + tid * 8);
+                const uint16_t *p = reinterpret_cast<const uint16_t *>(&v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    s_in[tid * 8 + j] = raw16_to_float<T>(p[j]);
+            }
+        } else {
+            for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+                const int row = i / TILE_K;
+                const int col = i % TILE_K;
+                const size_t go = o0 + row, gk = k0 + col;
+                s_w[col * TILE_O + row] =
+                    (go < out_features && gk < in_features)
+                        ? reinterpret_cast<const uint16_t *>(W)[go * in_features + gk]
+                        : 0;
+            }
+            if (tid < TILE_K)
+                s_in[tid] = (k0 + tid < in_features) ? raw16_to_float<T>(In[k0 + tid]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (o < out_features) {
+            const uint16_t *sw = s_w + half * (TILE_K / SPLIT) * TILE_O + lane;
+            const float *si = s_in + half * (TILE_K / SPLIT);
+#pragma unroll
+            for (int k = 0; k < TILE_K / SPLIT; ++k)
+                acc += raw16_to_float<T>(sw[k * TILE_O]) * si[k];
+        }
+        __syncthreads();
+    }
+
+    if (o < out_features)
+        s_acc[half * TILE_O + lane] = acc;
+    __syncthreads();
+    if (o < out_features && half == 0) {
+        float v = s_acc[lane] + s_acc[TILE_O + lane] + s_acc[2 * TILE_O + lane] +
+                  s_acc[3 * TILE_O + lane];
+        if (bias)
+            v += to_float(bias[o]);
+        out[o] = from_float<T>(v);
+    }
+}
+
+template <typename T>
+__global__ void linear_gemv_kernel_f32(T *out, const T *in, const T *weight, const T *bias,
+                                       size_t in_features, size_t out_features) {
+    constexpr int TILE_O = 64;
+    constexpr int TILE_K = 64;
+    constexpr int BLOCK = 64;
+    extern __shared__ __align__(16) float s_wf[]; // [TILE_K][TILE_O] 转置
+    float *s_in_f = s_wf + TILE_K * TILE_O;       // [TILE_K]
+
+    const int tid = threadIdx.x;
+    const size_t o = blockIdx.x * TILE_O + tid;
+    const size_t o0 = blockIdx.x * TILE_O;
+    const float *W = reinterpret_cast<const float *>(weight);
+    const float *In = reinterpret_cast<const float *>(in);
+    const size_t ktiles = (in_features + TILE_K - 1) / TILE_K;
+    float acc = 0.0f;
+
+    for (size_t kt = 0; kt < ktiles; ++kt) {
+        const size_t k0 = kt * TILE_K;
+        for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+            const int row = i / TILE_K;
+            const int col = i % TILE_K;
+            const size_t go = o0 + row, gk = k0 + col;
+            s_wf[col * TILE_O + row] =
+                (go < out_features && gk < in_features) ? W[go * in_features + gk] : 0.0f;
+        }
+        if (tid < TILE_K)
+            s_in_f[tid] = (k0 + tid < in_features) ? In[k0 + tid] : 0.0f;
+        __syncthreads();
+
+        if (o < out_features) {
+#pragma unroll
+            for (int k = 0; k < TILE_K; ++k)
+                acc += s_wf[k * TILE_O + tid] * s_in_f[k];
+        }
+        __syncthreads();
+    }
+
+    if (o < out_features) {
+        if (bias)
+            acc += to_float(bias[o]);
+        out[o] = from_float<T>(acc);
+    }
+}
+
+// =====================================================================
+// GEMM (prefill 阶段, batch > 1): out[b][n] = sum_k in[b][k] * W[n][k] (+ bias)
+// 经典 smem tiling: 每 block 计算 BM x BN 输出块, BK 为内积维度。
+// s_a 按 [BM][BK] 存储, s_b 按 [BK][BN] 转置存储; 256 线程(16x16), 每线程 2x2 累加器。
+// 行主序布局 + (BK+1)/(BN+1) padding 保证读无 bank conflict。
+// =====================================================================
+template <typename T>
+__global__ void linear_gemm_kernel(T *out, const T *in, const T *weight, const T *bias,
+                                   size_t batch, size_t in_features, size_t out_features) {
+    constexpr int BM = 32, BN = 32, BK = 16;
+    constexpr int BLOCK = 256;
+    __shared__ float s_a[BM][BK + 1];
+    __shared__ float s_b[BK][BN + 1];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15; // BN 方向
+    const int ty = tid >> 4; // BM 方向
+    const size_t b0 = blockIdx.y * BM;
+    const size_t n0 = blockIdx.x * BN;
+    const size_t ktiles = (in_features + BK - 1) / BK;
+    float acc[2][2] = {};
+
+    for (size_t kt = 0; kt < ktiles; ++kt) {
+        const size_t k0 = kt * BK;
+        // 加载 A 块: s_a[bm][bk] = in[b0+bm][k0+bk]
+        for (int i = tid; i < BM * BK; i += BLOCK) {
+            const int bm = i / BK, bk = i % BK;
+            const size_t gb = b0 + bm, gk = k0 + bk;
+            s_a[bm][bk] = (gb < batch && gk < in_features)
+                              ? to_float(in[gb * in_features + gk])
+                              : 0.0f;
+        }
+        // 加载 B 块(转置): s_b[bk][bn] = W[n0+bn][k0+bk]
+        for (int i = tid; i < BK * BN; i += BLOCK) {
+            const int bk = i / BN, bn = i % BN;
+            const size_t gn = n0 + bn, gk = k0 + bk;
+            s_b[bk][bn] = (gn < out_features && gk < in_features)
+                              ? to_float(weight[gn * in_features + gk])
+                              : 0.0f;
+        }
+        __syncthreads();
+
+        // 每线程 2x2 输出: acc[r][c] 对应 out[b0+ty*2+r][n0+tx*2+c]
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float a = s_a[ty * 2 + r][k];
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                    acc[r][c] += a * s_b[k][tx * 2 + c];
+            }
+        }
+        __syncthreads();
+    }
+
+    // 写回
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const size_t gb = b0 + ty * 2 + r;
+        if (gb >= batch)
+            continue;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const size_t gn = n0 + tx * 2 + c;
+            if (gn >= out_features)
+                continue;
+            float v = acc[r][c];
+            if (bias)
+                v += to_float(bias[gn]);
+            out[gb * out_features + gn] = from_float<T>(v);
+        }
+    }
+}
+
+// =====================================================================
+// 调度: batch == 1 -> GEMV (bf16/f16 走双缓冲版, f32 走简单版); batch > 1 -> GEMM
+// =====================================================================
+template <typename T>
+inline void launch_linear(std::byte *out, const std::byte *in, const std::byte *weight,
+                          const std::byte *bias, size_t batch_size, size_t in_features,
+                          size_t out_features) {
+    T *o = reinterpret_cast<T *>(out);
+    const T *i = reinterpret_cast<const T *>(in);
+    const T *w = reinterpret_cast<const T *>(weight);
+    const T *b = reinterpret_cast<const T *>(bias);
+
+    if (batch_size == 1) {
+        constexpr int TILE_O = 64;
+        constexpr int TILE_K = 64;
+        constexpr int BLOCK = 128;
+        const size_t grid = (out_features + TILE_O - 1) / TILE_O;
+        if constexpr (std::is_same_v<T, float>) {
+            const size_t smem = (TILE_K * TILE_O + TILE_K) * sizeof(float);
+            linear_gemv_kernel_f32<T><<<grid, BLOCK, smem>>>(o, i, w, b, in_features,
+                                                             out_features);
+        } else {
+            constexpr int BLOCK256 = 256;
+            const size_t smem = TILE_K * TILE_O * sizeof(uint16_t) + TILE_K * sizeof(float) +
+                                4 * TILE_O * sizeof(float);
+            linear_gemv_kernel_u16<T><<<grid, BLOCK256, smem>>>(o, i, w, b, in_features,
+                                                                out_features);
+        }
+    } else {
+        constexpr int BM = 32, BN = 32;
+        constexpr int BLOCK = 256;
+        dim3 grid((out_features + BN - 1) / BN, (batch_size + BM - 1) / BM);
+        linear_gemm_kernel<T><<<grid, BLOCK>>>(o, i, w, b, batch_size, in_features, out_features);
+    }
+}
+
+void linear(std::byte *out, const std::byte *in, const std::byte *weight,
+            const std::byte *bias, llaisysDataType_t type, size_t batch_size,
+            size_t in_features, size_t out_features) {
+    switch (type) {
+    case LLAISYS_DTYPE_F32:
+        launch_linear<float>(out, in, weight, bias, batch_size, in_features, out_features);
+        return;
+    case LLAISYS_DTYPE_BF16:
+        launch_linear<llaisys::bf16_t>(out, in, weight, bias, batch_size, in_features,
+                                       out_features);
+        return;
+    case LLAISYS_DTYPE_F16:
+        launch_linear<llaisys::fp16_t>(out, in, weight, bias, batch_size, in_features,
+                                       out_features);
+        return;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+
+// =====================================================================
+// 融合多投影 linear (bf16/f16): 多个共享同一输入(如 q/k/v、gate/up)的 GEMV
+// 在一个 kernel 内按 block 分段并行执行。grid 覆盖所有投影的 tile 总数,
+// 每个 block 通过 tile 范围定位到所属投影。相比逐个 launch, 消除 kernel
+// 间串行气泡, 所有投影的 blocks 同时驻留 SM, 等效于多 kernel 并行。
+// =====================================================================
+template <typename T, int NPROJ>
+struct FusedLinearParams {
+    T *outs[NPROJ];
+    const T *weights[NPROJ];
+    const T *biases[NPROJ];
+    size_t out_f[NPROJ];
+};
+
+template <typename T, int NPROJ>
+__global__ void linear_fused_kernel(FusedLinearParams<T, NPROJ> p, const T *in,
+                                    size_t in_features) {
+    constexpr int TILE_O = 64;
+    constexpr int TILE_K = 64;
+    constexpr int BLOCK = 256;
+    constexpr int SPLIT = 4;
+    extern __shared__ __align__(16) uint16_t s_w[];              // [TILE_K][TILE_O] 转置
+    float *s_in = reinterpret_cast<float *>(s_w + TILE_K * TILE_O); // [TILE_K]
+    float *s_acc = s_in + TILE_K;                                 // [SPLIT][TILE_O]
+
+    // block -> 投影
+    size_t blk = blockIdx.x;
+    int proj = 0;
+#pragma unroll
+    for (int j = 0; j < NPROJ; ++j) {
+        const size_t tiles = (p.out_f[j] + TILE_O - 1) / TILE_O;
+        if (blk < tiles) {
+            proj = j;
+            break;
+        }
+        blk -= tiles;
+    }
+    const size_t out_features = p.out_f[proj];
+    const T *weight = p.weights[proj];
+    const T *bias = p.biases[proj];
+    T *out = p.outs[proj];
+
+    const int tid = threadIdx.x;
+    const int half = tid / TILE_O;
+    const int lane = tid % TILE_O;
+    const size_t o = blk * TILE_O + lane;
+    const size_t o0 = blk * TILE_O;
+    const uint16_t *W = reinterpret_cast<const uint16_t *>(weight);
+    const uint16_t *In = reinterpret_cast<const uint16_t *>(in);
+    const size_t ktiles = (in_features + TILE_K - 1) / TILE_K;
+    float acc = 0.0f;
+
+    for (size_t kt = 0; kt < ktiles; ++kt) {
+        const size_t k0 = kt * TILE_K;
+        const bool full = (o0 + TILE_O <= out_features) && (k0 + TILE_K <= in_features) &&
+                          (in_features % 8 == 0);
+        if (full) {
+            for (int i = tid; i < TILE_O * (TILE_K / 8); i += BLOCK) {
+                const int row = i / (TILE_K / 8);
+                const int col = i % (TILE_K / 8);
+                const uint4 v =
+                    *reinterpret_cast<const uint4 *>(W + (o0 + row) * in_features + k0 + col * 8);
+                const uint16_t *p = reinterpret_cast<const uint16_t *>(&v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    s_w[(col * 8 + j) * TILE_O + row] = p[j];
+            }
+            if (tid < TILE_K / 8) {
+                const uint4 v = *reinterpret_cast<const uint4 *>(In + k0 + tid * 8);
+                const uint16_t *p = reinterpret_cast<const uint16_t *>(&v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    s_in[tid * 8 + j] = raw16_to_float<T>(p[j]);
+            }
+        } else {
+            for (int i = tid; i < TILE_O * TILE_K; i += BLOCK) {
+                const int row = i / TILE_K;
+                const int col = i % TILE_K;
+                const size_t go = o0 + row, gk = k0 + col;
+                s_w[col * TILE_O + row] =
+                    (go < out_features && gk < in_features)
+                        ? reinterpret_cast<const uint16_t *>(W)[go * in_features + gk]
+                        : 0;
+            }
+            if (tid < TILE_K)
+                s_in[tid] = (k0 + tid < in_features) ? raw16_to_float<T>(In[k0 + tid]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (o < out_features) {
+            const uint16_t *sw = s_w + half * (TILE_K / SPLIT) * TILE_O + lane;
+            const float *si = s_in + half * (TILE_K / SPLIT);
+#pragma unroll
+            for (int k = 0; k < TILE_K / SPLIT; ++k)
+                acc += raw16_to_float<T>(sw[k * TILE_O]) * si[k];
+        }
+        __syncthreads();
+    }
+
+    if (o < out_features)
+        s_acc[half * TILE_O + lane] = acc;
+    __syncthreads();
+    if (o < out_features && half == 0) {
+        float v = s_acc[lane] + s_acc[TILE_O + lane] + s_acc[2 * TILE_O + lane] +
+                  s_acc[3 * TILE_O + lane];
+        if (bias)
+            v += to_float(bias[o]);
+        out[o] = from_float<T>(v);
+    }
+}
+
+template <typename T>
+void linear_fused_impl(std::byte *const *outs, const std::byte *in,
+                       const std::byte *const *weights, const std::byte *const *biases,
+                       const size_t *out_features, size_t n_proj, size_t in_features) {
+    constexpr int TILE_O = 64, TILE_K = 64;
+    constexpr int BLOCK = 256;
+    size_t total = 0;
+    for (size_t j = 0; j < n_proj; ++j)
+        total += (out_features[j] + TILE_O - 1) / TILE_O;
+    const size_t smem = TILE_K * TILE_O * sizeof(uint16_t) + TILE_K * sizeof(float) +
+                        4 * TILE_O * sizeof(float);
+    const T *inp = reinterpret_cast<const T *>(in);
+
+    if (n_proj == 2) {
+        FusedLinearParams<T, 2> p;
+        p.outs[0] = reinterpret_cast<T *>(outs[0]);
+        p.outs[1] = reinterpret_cast<T *>(outs[1]);
+        p.weights[0] = reinterpret_cast<const T *>(weights[0]);
+        p.weights[1] = reinterpret_cast<const T *>(weights[1]);
+        p.biases[0] = reinterpret_cast<const T *>(biases[0]);
+        p.biases[1] = reinterpret_cast<const T *>(biases[1]);
+        p.out_f[0] = out_features[0];
+        p.out_f[1] = out_features[1];
+        linear_fused_kernel<T, 2><<<total, BLOCK, smem>>>(p, inp, in_features);
+    } else if (n_proj == 3) {
+        FusedLinearParams<T, 3> p;
+        p.outs[0] = reinterpret_cast<T *>(outs[0]);
+        p.outs[1] = reinterpret_cast<T *>(outs[1]);
+        p.outs[2] = reinterpret_cast<T *>(outs[2]);
+        p.weights[0] = reinterpret_cast<const T *>(weights[0]);
+        p.weights[1] = reinterpret_cast<const T *>(weights[1]);
+        p.weights[2] = reinterpret_cast<const T *>(weights[2]);
+        p.biases[0] = reinterpret_cast<const T *>(biases[0]);
+        p.biases[1] = reinterpret_cast<const T *>(biases[1]);
+        p.biases[2] = reinterpret_cast<const T *>(biases[2]);
+        p.out_f[0] = out_features[0];
+        p.out_f[1] = out_features[1];
+        p.out_f[2] = out_features[2];
+        linear_fused_kernel<T, 3><<<total, BLOCK, smem>>>(p, inp, in_features);
+    } else {
+        EXCEPTION_UNSUPPORTED_DEVICE;
+    }
+}
+
+void linear_fused(std::byte *const *outs, const std::byte *in,
+                  const std::byte *const *weights, const std::byte *const *biases,
+                  const size_t *out_features, size_t n_proj, llaisysDataType_t type,
+                  size_t in_features) {
+    switch (type) {
+    case LLAISYS_DTYPE_BF16:
+        linear_fused_impl<llaisys::bf16_t>(outs, in, weights, biases, out_features, n_proj,
+                                           in_features);
+        return;
+    case LLAISYS_DTYPE_F16:
+        linear_fused_impl<llaisys::fp16_t>(outs, in, weights, biases, out_features, n_proj,
+                                           in_features);
+        return;
+    case LLAISYS_DTYPE_F32:
+        // f32 逐个走普通 linear
+        for (size_t j = 0; j < n_proj; ++j)
+            linear(outs[j], in, weights[j], biases[j], type, 1, in_features, out_features[j]);
+        return;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+}
+
+} // namespace llaisys::ops::metax
