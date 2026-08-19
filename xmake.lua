@@ -18,6 +18,18 @@ if has_config("nv-gpu") then
     includes("xmake/nvidia.lua")
 end
 
+-- MetaX (曦云 C500) --
+option("mx-gpu")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Whether to compile implementations for MetaX GPU (native MXMACA)")
+option_end()
+
+if has_config("mx-gpu") then
+    add_defines("ENABLE_METAX_API")
+    includes("xmake/metax.lua")
+end
+
 target("llaisys-utils")
     set_kind("static")
 
@@ -37,6 +49,12 @@ target("llaisys-device")
     set_kind("static")
     add_deps("llaisys-utils")
     add_deps("llaisys-device-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-device-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_deps("llaisys-device-metax")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -83,6 +101,12 @@ target_end()
 target("llaisys-ops")
     set_kind("static")
     add_deps("llaisys-ops-cpu")
+    if has_config("nv-gpu") then
+        add_deps("llaisys-ops-nvidia")
+    end
+    if has_config("mx-gpu") then
+        add_deps("llaisys-ops-metax")
+    end
 
     set_languages("cxx17")
     set_warnings("all", "error")
@@ -103,20 +127,21 @@ target("llaisys")
     add_deps("llaisys-tensor")
     add_deps("llaisys-ops")
 
+    if has_config("mx-gpu") then
+        add_deps("llaisys-device-metax")
+        add_deps("llaisys-ops-metax")
+    end
+
     set_languages("cxx17")
     set_warnings("all", "error")
     add_files("src/llaisys/*.cc")
+    add_files("src/models/*/*.cpp")
     set_installdir(".")
 
     
-    after_install(function (target)
+    after_build(function (target)
         -- copy shared library to python package
         print("Copying llaisys to python/llaisys/libllaisys/ ..")
-        if is_plat("windows") then
-            os.cp("bin/*.dll", "python/llaisys/libllaisys/")
-        end
-        if is_plat("linux") then
-            os.cp("lib/*.so", "python/llaisys/libllaisys/")
-        end
+        os.cp(target:targetfile(), "python/llaisys/libllaisys/")
     end)
 target_end()
