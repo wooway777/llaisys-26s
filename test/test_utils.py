@@ -1,6 +1,16 @@
 import llaisys
 import torch
 
+# The reference has to be at least as precise as the kernel it judges. Torch
+# defaults `allow_tf32` to True, so an f32 matmul reference silently runs in
+# TF32 (10-bit mantissa) and lands ~1e-4 off the true result, while our kernels
+# accumulate in fp32 and land ~1e-8 off. Comparing them at the f32 tolerance of
+# 1e-5 then fails the *kernel* for the reference's error: measured against a
+# float64 CPU arbiter on MetaX C500, torch was 1.40e-04 off on the 2x2x1x1x4
+# self-attention case where our kernel was 1.07e-08 off. Ask for true fp32.
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+
 
 def random_tensor(
     shape, dtype_name, device_name, device_id=0, scale=None, bias=None
@@ -186,7 +196,7 @@ def benchmark(torch_func, llaisys_func, device_name, warmup=10, repeat=100):
 def torch_device(device_name: str, device_id=0):
     if device_name == "cpu":
         return torch.device("cpu")
-    elif device_name == "nvidia":
+    elif device_name in ("nvidia", "metax"):
         return torch.device(f"cuda:{device_id}")
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
@@ -197,6 +207,8 @@ def llaisys_device(device_name: str):
         return llaisys.DeviceType.CPU
     elif device_name == "nvidia":
         return llaisys.DeviceType.NVIDIA
+    elif device_name == "metax":
+        return llaisys.DeviceType.METAX
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
 
@@ -206,6 +218,8 @@ def device_name(llaisys_device: llaisys.DeviceType):
         return "cpu"
     elif llaisys_device == llaisys.DeviceType.NVIDIA:
         return "nvidia"
+    elif llaisys_device == llaisys.DeviceType.METAX:
+        return "metax"
     else:
         raise ValueError(f"Unsupported llaisys device: {llaisys_device}")
 

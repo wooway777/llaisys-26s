@@ -4,6 +4,10 @@
 #include "../../utils.hpp"
 
 #include "cpu/add_cpu.hpp"
+#ifdef ENABLE_CUDA_COMPAT_OPS
+#include "../cuda/dispatch.hpp"
+#include "cuda/add_cuda.hpp"
+#endif
 
 namespace llaisys::ops {
 void add(tensor_t c, tensor_t a, tensor_t b) {
@@ -13,23 +17,16 @@ void add(tensor_t c, tensor_t a, tensor_t b) {
     CHECK_SAME_DTYPE(c->dtype(), a->dtype(), b->dtype());
     ASSERT(c->isContiguous() && a->isContiguous() && b->isContiguous(), "Add: all tensors must be contiguous.");
 
-    // always support cpu calculation
     if (c->deviceType() == LLAISYS_DEVICE_CPU) {
         return cpu::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
     }
 
-    llaisys::core::context().setDevice(c->deviceType(), c->deviceId());
-
-    switch (c->deviceType()) {
-    case LLAISYS_DEVICE_CPU:
-        return cpu::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
-#ifdef ENABLE_NVIDIA_API
-    case LLAISYS_DEVICE_NVIDIA:
-        TO_BE_IMPLEMENTED();
-        return;
-#endif
-    default:
-        EXCEPTION_UNSUPPORTED_DEVICE;
+#ifdef ENABLE_CUDA_COMPAT_OPS
+    if (cuda::isAvailableDevice(c->deviceType())) {
+        llaisys::core::context().setDevice(c->deviceType(), c->deviceId());
+        return cuda::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
     }
+#endif
+    EXCEPTION_UNSUPPORTED_DEVICE;
 }
 } // namespace llaisys::ops
