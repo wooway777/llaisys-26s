@@ -3,6 +3,7 @@
 #include "../utils.hpp"
 
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <sstream>
 
@@ -164,42 +165,112 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    TO_BE_IMPLEMENTED();
+    ptrdiff_t expected = 1;
+    for (size_t i = ndim(); i-- > 0;) {
+        if (_meta.shape[i] > 1 && _meta.strides[i] != expected) {
+            return false;
+        }
+        expected *= static_cast<ptrdiff_t>(_meta.shape[i]);
+    }
     return true;
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(order.size() == ndim(), "permute order must have the same rank");
+    std::vector<bool> seen(ndim(), false);
+    TensorMeta meta = _meta;
+    meta.shape.resize(ndim());
+    meta.strides.resize(ndim());
+    for (size_t i = 0; i < ndim(); ++i) {
+        CHECK_ARGUMENT(order[i] < ndim() && !seen[order[i]], "invalid permute order");
+        seen[order[i]] = true;
+        meta.shape[i] = _meta.shape[order[i]];
+        meta.strides[i] = _meta.strides[order[i]];
+    }
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, _offset));
 }
 
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(isContiguous(), "view requires a contiguous tensor");
+    size_t old_numel = numel();
+    size_t new_numel = std::accumulate(shape.begin(), shape.end(), size_t(1), std::multiplies<size_t>());
+    CHECK_ARGUMENT(old_numel == new_numel, "view shape has a different number of elements");
+    std::vector<ptrdiff_t> strides(shape.size());
+    ptrdiff_t stride = 1;
+    for (size_t i = shape.size(); i-- > 0;) {
+        strides[i] = stride;
+        stride *= static_cast<ptrdiff_t>(shape[i]);
+    }
+    return std::shared_ptr<Tensor>(new Tensor(TensorMeta{_meta.dtype, shape, strides}, _storage, _offset));
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    CHECK_ARGUMENT(dim < ndim(), "slice dimension out of range");
+    CHECK_ARGUMENT(start <= end && end <= _meta.shape[dim], "slice range out of range");
+    TensorMeta meta = _meta;
+    meta.shape[dim] = end - start;
+    size_t offset = _offset + static_cast<size_t>(start * _meta.strides[dim]) * elementSize();
+    return std::shared_ptr<Tensor>(new Tensor(std::move(meta), _storage, offset));
 }
 
 void Tensor::load(const void *src_) {
-    TO_BE_IMPLEMENTED();
+    CHECK_ARGUMENT(src_ != nullptr || numel() == 0, "source pointer is null");
+    core::context().setDevice(deviceType(), deviceId());
+    auto kind = deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_H2D;
+    core::context().runtime().api()->memcpy_sync(data(), src_, numel() * elementSize(), kind);
 }
 
 tensor_t Tensor::contiguous() const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (isContiguous()) {
+        return std::shared_ptr<Tensor>(new Tensor(_meta, _storage, _offset));
+    }
+    auto out = create(_meta.shape, _meta.dtype, deviceType(), deviceId());
+    core::context().setDevice(deviceType(), deviceId());
+    auto *api = core::context().runtime().api();
+    const auto kind = deviceType() == LLAISYS_DEVICE_CPU ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_D2D;
+    std::vector<size_t> index(ndim(), 0);
+    size_t linear = 0;
+    std::function<void(size_t, size_t)> copy_dim = [&](size_t dim, size_t src_elem_offset) {
+        if (dim == ndim()) {
+            api->memcpy_sync(out->data() + linear * elementSize(), data() + src_elem_offset * elementSize(), elementSize(), kind);
+            ++linear;
+            return;
+        }
+        for (size_t i = 0; i < _meta.shape[dim]; ++i) {
+            copy_dim(dim + 1, src_elem_offset + i * static_cast<size_t>(_meta.strides[dim]));
+        }
+    };
+    copy_dim(0, 0);
+    return out;
 }
 
 tensor_t Tensor::reshape(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (isContiguous()) {
+        return view(shape);
+    }
+    return contiguous()->view(shape);
 }
 
 tensor_t Tensor::to(llaisysDeviceType_t device_type, int device) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    if (device < 0) {
+        device = deviceType() == device_type ? deviceId() : 0;
+    }
+    auto src = isContiguous() ? std::shared_ptr<const Tensor>(this, [](const Tensor *) {}) : std::shared_ptr<const Tensor>(contiguous());
+    core::context().setDevice(device_type, device);
+    auto out = create(_meta.shape, _meta.dtype, device_type, device);
+    llaisysMemcpyKind_t kind;
+    if (deviceType() == LLAISYS_DEVICE_CPU && device_type == LLAISYS_DEVICE_CPU) kind = LLAISYS_MEMCPY_H2H;
+    else if (deviceType() == LLAISYS_DEVICE_CPU) kind = LLAISYS_MEMCPY_H2D;
+    else if (device_type == LLAISYS_DEVICE_CPU) kind = LLAISYS_MEMCPY_D2H;
+    else kind = LLAISYS_MEMCPY_D2D;
+    // CUDA copies must execute in the context that owns the device pointer.
+    if (kind == LLAISYS_MEMCPY_D2H) {
+        core::context().setDevice(deviceType(), deviceId());
+    } else {
+        core::context().setDevice(device_type, device);
+    }
+    core::context().runtime().api()->memcpy_sync(out->data(), src->data(), numel() * elementSize(), kind);
+    return out;
 }
 
 } // namespace llaisys
