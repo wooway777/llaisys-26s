@@ -1,0 +1,35 @@
+#include "llaisys/models/qwen2.h"
+
+#include "../models/qwen2/qwen2.hpp"
+
+struct LlaisysQwen2Model {
+    llaisys::models::Qwen2Model *model;
+};
+
+__C {
+    struct LlaisysQwen2Model *llaisysQwen2ModelCreate(
+        const LlaisysQwen2Meta *meta,
+        llaisysDeviceType_t device,
+        int *device_ids,
+        int ndevice) {
+        
+        const int device_id = (ndevice > 0 && device_ids != nullptr) ? device_ids[0] : 0;
+        return new LlaisysQwen2Model{new llaisys::models::Qwen2Model(meta, device, device_id)};
+    }
+
+    void llaisysQwen2ModelDestroy(struct LlaisysQwen2Model *model) {
+        if (model == nullptr) {
+            return;
+        }
+        delete model->model;
+        delete model;
+    }
+
+    struct LlaisysQwen2Weights *llaisysQwen2ModelWeights(struct LlaisysQwen2Model *model) {
+        return model->model->weights();
+    }
+
+    int64_t llaisysQwen2ModelInfer(struct LlaisysQwen2Model *model, int64_t *token_ids, size_t ntoken) {
+        return model->model->infer(token_ids, ntoken);
+    }
+}
