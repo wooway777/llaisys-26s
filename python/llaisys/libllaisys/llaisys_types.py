@@ -6,6 +6,7 @@ from enum import IntEnum
 class DeviceType(IntEnum):
     CPU = 0
     NVIDIA = 1
+    ILUVATAR = NVIDIA
     COUNT = 2
 
 

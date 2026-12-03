@@ -186,7 +186,7 @@ def benchmark(torch_func, llaisys_func, device_name, warmup=10, repeat=100):
 def torch_device(device_name: str, device_id=0):
     if device_name == "cpu":
         return torch.device("cpu")
-    elif device_name == "nvidia":
+    elif device_name in ("nvidia", "iluvatar"):
         return torch.device(f"cuda:{device_id}")
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
@@ -195,7 +195,7 @@ def torch_device(device_name: str, device_id=0):
 def llaisys_device(device_name: str):
     if device_name == "cpu":
         return llaisys.DeviceType.CPU
-    elif device_name == "nvidia":
+    elif device_name in ("nvidia", "iluvatar"):
         return llaisys.DeviceType.NVIDIA
     else:
         raise ValueError(f"Unsupported device name: {device_name}")
