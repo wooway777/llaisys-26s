@@ -164,27 +164,96 @@ void Tensor::debug() const {
 }
 
 bool Tensor::isContiguous() const {
-    TO_BE_IMPLEMENTED();
+    ptrdiff_t expected_stride = 1;
+    for (size_t i = _meta.shape.size(); i > 0; i--) {
+        if (_meta.strides[i - 1] != expected_stride) {
+            return false;
+        }
+        expected_stride *= static_cast<ptrdiff_t>(_meta.shape[i - 1]);
+    }
     return true;
 }
 
 tensor_t Tensor::permute(const std::vector<size_t> &order) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    size_t ndim_ = _meta.shape.size();
+
+    // 1. 校验 order 长度
+    CHECK_ARGUMENT(order.size() == ndim_,
+                   "permute() order size must match tensor ndim");
+
+    // 2. 校验 order 是合法排列（无越界、无重复）
+    std::vector<bool> seen(ndim_, false);
+    for (size_t idx : order) {
+        CHECK_ARGUMENT(idx < ndim_, "permute() order index out of range");
+        CHECK_ARGUMENT(!seen[idx], "permute() order contains duplicate index");
+        seen[idx] = true;
+    }
+
+    // 3. 按 order 重排 shape 和 strides
+    std::vector<size_t> new_shape(ndim_);
+    std::vector<ptrdiff_t> new_strides(ndim_);
+    for (size_t i = 0; i < ndim_; i++) {
+        new_shape[i] = _meta.shape[order[i]];
+        new_strides[i] = _meta.strides[order[i]];
+    }
+
+    // 4. 构建新 TensorMeta，共享同一 _storage
+    TensorMeta new_meta{_meta.dtype, new_shape, new_strides};
+    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
 }
 
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    // 1. 张量必须内存连续
+    CHECK_ARGUMENT(isContiguous(), "view() requires a contiguous tensor");
+
+    // 2. 新旧 shape 的元素总数必须一致
+    size_t new_numel = 1;
+    for (size_t s : shape) new_numel *= s;
+    CHECK_ARGUMENT(new_numel == numel(), "view() shape is incompatible: element count mismatch");
+
+    // 3. 计算新的行优先连续 strides
+    size_t ndim_ = shape.size();
+    std::vector<ptrdiff_t> new_strides(ndim_);
+    size_t stride = 1;
+    for (size_t i = 1; i <= ndim_; i++) {
+        new_strides[ndim_ - i] = stride;
+        stride *= shape[ndim_ - i];
+    }
+
+    // 4. 构建新 TensorMeta，共享同一 _storage
+    TensorMeta new_meta{_meta.dtype, shape, new_strides};
+    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
 }
 
 tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    // 1. 校验 dim 不越界
+    CHECK_ARGUMENT(dim < _meta.shape.size(),
+                   "slice() dim out of range");
+
+    // 2. 校验 start/end 合法
+    CHECK_ARGUMENT(start < end,
+                   "slice() start must be less than end");
+    CHECK_ARGUMENT(end <= _meta.shape[dim],
+                   "slice() end out of range for this dimension");
+
+    // 3. 构建新 shape：只修改被切片的那个维度
+    std::vector<size_t> new_shape = _meta.shape;
+    new_shape[dim] = end - start;
+
+    // 4. 计算新的字节偏移：在原 _offset 基础上加上 start 对应的偏移
+    size_t new_offset = _offset +
+                        static_cast<size_t>(_meta.strides[dim]) * start * elementSize();
+
+    // 5. strides 不变，直接复用 _meta
+    TensorMeta new_meta{_meta.dtype, new_shape, _meta.strides};
+    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, new_offset));
 }
 
 void Tensor::load(const void *src_) {
-    TO_BE_IMPLEMENTED();
+    size_t bytes = numel() * elementSize();
+    core::context().setDevice(this->deviceType(), this->deviceId());
+    llaisysMemcpyKind_t kind = _storage->isHost() ? LLAISYS_MEMCPY_H2H : LLAISYS_MEMCPY_H2D;
+    core::context().runtime().api()->memcpy_sync(this->data(), src_, bytes, kind);
 }
 
 tensor_t Tensor::contiguous() const {
